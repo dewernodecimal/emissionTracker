@@ -1,6 +1,7 @@
 from google import genai          # Google Gemini library
 import time                       # for retry waits
 import os                         # to read environment variables
+import json                       # to parse the structured JSON response from Gemini
 from dotenv import load_dotenv    # to load the .env file
 
 load_dotenv()   # reads the .env file and loads the variables into the environment
@@ -24,7 +25,7 @@ def classify_dataset(df):
     column_names = ", ".join(df.columns.tolist())
 
 
-    # prompt for gemini — now supports multiple categories in one file
+    # prompt for gemini — asks for categories AND a reason, returned as JSON
     prompt = f"""
 You are a carbon emission data classifier.
 
@@ -43,10 +44,13 @@ Here are the first few rows of data:
 {sample_text}
 
 Rules:
-- If the file contains only ONE type of data, reply with just that one word. Example: Travel
-- If the file contains a MIX of multiple types, reply with all that apply separated by commas. Example: Travel, Commute
-- If you cannot tell at all, reply with: Unknown
-- Do not explain. Do not add punctuation beyond commas. Just the category words.
+- If the file contains only ONE type of data, set "categories" to that one word. Example: "Travel"
+- If the file contains a MIX of multiple types, set "categories" to all that apply, comma-separated. Example: "Travel, Commute"
+- If you cannot tell at all, set "categories" to "Unknown"
+- In "reason", write ONE short sentence explaining what columns or values led to your decision.
+
+Reply ONLY with valid JSON in this exact format, no markdown, no extra text:
+{{"categories": "Travel", "reason": "Columns like flight_number and destination indicate business travel data."}}
 """
 
     # send the prompt to Gemini — retry up to 3 times if the server is busy
@@ -64,19 +68,35 @@ Rules:
             else:
                 raise e                               # on the 3rd failure, give up and raise the error
 
-    # pull the text out of the response and clean up whitespace
+    # pull the raw text out of the response
     raw = response.text.strip()
 
-    # split by comma in case multiple categories were returned (e.g. "Travel, Commute")
-    parts = [p.strip().capitalize() for p in raw.split(",")]
+    # Gemini sometimes wraps JSON in markdown code fences — strip them if present
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]          # grab content between the fences
+        if raw.startswith("json"):
+            raw = raw[4:]                  # remove the word "json" at the start
+        raw = raw.strip()
 
-    valid = {"Travel", "Commute", "Waste", "Unknown"}   # set of valid answers
+    # parse the JSON response into a Python dict
+    try:
+        parsed = json.loads(raw)
+        categories_raw = parsed.get("categories", "Unknown")
+        reason         = parsed.get("reason", "No reason provided.")
+    except json.JSONDecodeError:
+        # if Gemini didn't return valid JSON, fall back gracefully
+        categories_raw = "Unknown"
+        reason         = "Could not parse AI response."
 
-    # keep only the parts that are valid category names
+    # validate the categories — keep only known values
+    valid = {"Travel", "Commute", "Waste", "Unknown"}
+    parts   = [p.strip().capitalize() for p in categories_raw.split(",")]
     matched = [p for p in parts if p in valid]
 
     if not matched:
-        return "Unknown"   # nothing matched — fall back to Unknown
+        return {"categories": "Unknown", "reason": reason}
 
-    # if multiple categories found, join them back as a string e.g. "Travel, Waste"
-    return ", ".join(matched)
+    return {
+        "categories": ", ".join(matched),   # e.g. "Travel" or "Travel, Waste"
+        "reason":     reason                # one-sentence explanation from Gemini
+    }

@@ -79,33 +79,41 @@ if uploaded_files:
 
             with st.spinner("Classifying..."):      # show a loading spinner while AI thinks
                 try:
-                    category = classify_dataset(df)     # call our classify function
+                    result   = classify_dataset(df)      # returns {"categories": "...", "reason": "..."}
+                    category = result["categories"]
+                    reason   = result["reason"]
                 except Exception as e:
                     # if the API call fails (network error, quota exceeded, etc.)
                     category = "Unknown"
+                    reason   = ""
                     st.error(f"AI classification failed: {e}")
 
             # step 4: show the result — handles single or multiple categories
             category_map = {
-                "Travel"  : "✈️  Category 6 — Business Travel",
-                "Commute" : "🚗  Category 7 — Employee Commuting",
-                "Waste"   : "🗑️  Category 5 — Waste Generated in Operations",
+                "Travel"  : "  Category 6 — Business Travel",
+                "Commute" : "  Category 7 — Employee Commuting",
+                "Waste"   : "  Category 5 — Waste Generated in Operations",
             }
 
             # split in case AI returned multiple e.g. "Travel, Waste"
             detected = [c.strip() for c in category.split(",")]
 
             if category == "Unknown" or not detected:
-                st.warning("❓ AI could not confidently classify this file.")
+                st.warning(" AI could not confidently classify this file.")
+                if reason:
+                    st.caption(f" Reason: {reason}")
 
             else:
                 for cat in detected:                          # loop through each detected category
                     if cat in category_map:
                         st.success(f"AI detected: **{cat}** — {category_map[cat]}")
 
+                # show the AI's reasoning below the result
+                st.caption(f" Reason: {reason}")
+
                 # if more than one category found, show a note explaining why
                 if len(detected) > 1:
-                    st.info("ℹ️ This file contains mixed data from multiple categories.")
+                    st.info("This file contains mixed data from multiple categories.")
 
         st.divider()    # draw a horizontal line between files
 
