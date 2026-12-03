@@ -1,0 +1,14 @@
+[project]
+name = "emission-tracker"
+version = "0.1.0"
+description = "AI-Powered Scope 3 Carbon Emission Tracker (Categories 5, 6, 7)"
+requires-python = ">=3.10"
+dependencies = [
+    "streamlit",
+    "pandas",
+    "openpyxl",
+    "google-genai",
+    "python-dotenv",
+    "numpy",
+    "psycopg2-binary",
+]

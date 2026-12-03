@@ -1,9 +1,7 @@
 import streamlit as st                    # streamlit for the web UI
 import pandas as pd                      # pandas to read CSV and Excel files
-from classify import classify_dataset    # our AI classifier we wrote in classify.py
-
-MAX_FILE_SIZE_MB    = 10                              # max file size we allow
-MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024  # convert to bytes
+from app.config import MAX_FILE_SIZE_MB, MAX_FILE_SIZE_BYTES
+from app.services.classifier_service import classify_dataset
 
 
 # ── safely load an uploaded file into a dataframe ──
@@ -83,37 +81,36 @@ if uploaded_files:
                     category = result["categories"]
                     reason   = result["reason"]
                 except Exception as e:
-                    # if the API call fails (network error, quota exceeded, etc.)
                     category = "Unknown"
                     reason   = ""
                     st.error(f"AI classification failed: {e}")
 
             # step 4: show the result — handles single or multiple categories
             category_map = {
-                "Travel"  : "  Category 6 — Business Travel",
-                "Commute" : "  Category 7 — Employee Commuting",
-                "Waste"   : "  Category 5 — Waste Generated in Operations",
+                "Travel"  : "✈️  Category 6 — Business Travel",
+                "Commute" : "🚗  Category 7 — Employee Commuting",
+                "Waste"   : "🗑️  Category 5 — Waste Generated in Operations",
             }
 
             # split in case AI returned multiple e.g. "Travel, Waste"
             detected = [c.strip() for c in category.split(",")]
 
             if category == "Unknown" or not detected:
-                st.warning(" AI could not confidently classify this file.")
+                st.warning("❓ AI could not confidently classify this file.")
                 if reason:
-                    st.caption(f" Reason: {reason}")
+                    st.caption(f"💬 Reason: {reason}")
 
             else:
-                for cat in detected:                          # loop through each detected category
+                for cat in detected:
                     if cat in category_map:
                         st.success(f"AI detected: **{cat}** — {category_map[cat]}")
 
                 # show the AI's reasoning below the result
-                st.caption(f" Reason: {reason}")
+                st.caption(f"💬 Reason: {reason}")
 
                 # if more than one category found, show a note explaining why
                 if len(detected) > 1:
-                    st.info("This file contains mixed data from multiple categories.")
+                    st.info("ℹ️ This file contains mixed data from multiple categories.")
 
         st.divider()    # draw a horizontal line between files
 
