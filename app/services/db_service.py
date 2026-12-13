@@ -1,0 +1,176 @@
+import hashlib
+import json
+import pandas as pd
+from app.database import get_connection
+
+
+def log_upload_batch(filename: str, df: pd.DataFrame, file_bytes: bytes, ingested_by: str):
+    """Insert a new uploaded file record in PostgreSQL upload_batches on every upload."""
+    file_hash = hashlib.sha256(file_bytes).hexdigest()
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO upload_batches
+                    (filename, total_records, file_size_bytes, file_hash_sha256, raw_columns, ingested_by_user)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s)
+                RETURNING batch_id;
+                """,
+                (
+                    filename,
+                    int(df.shape[0]),
+                    len(file_bytes),
+                    file_hash,
+                    json.dumps(df.columns.tolist()),
+                    ingested_by,
+                ),
+            )
+            batch_id = cur.fetchone()[0]
+        conn.commit()
+        return batch_id
+    finally:
+        conn.close()
+
+
+def fetch_upload_batches() -> pd.DataFrame:
+    """Fetch all rows from upload_batches."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT batch_id, filename, upload_timestamp, total_records,
+                       file_size_bytes, file_hash_sha256, raw_columns, ingested_by_user
+                FROM upload_batches
+                ORDER BY upload_timestamp DESC;
+                """
+            )
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+    finally:
+        conn.close()
+
+
+def fetch_emission_factors() -> pd.DataFrame:
+    """Fetch all emission_factors joined with data_sources."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT ef.factor_id, ds.source_name, ds.version_year, ds.url,
+                       ef.scope_category, ef.category_name, ef.activity_type,
+                       ef.unit, ef.co2e_factor
+                FROM emission_factors ef
+                JOIN data_sources ds ON ef.source_id = ds.id
+                ORDER BY ef.scope_category, ef.activity_type;
+                """
+            )
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+    finally:
+        conn.close()
+
+
+def fetch_activities_and_emissions() -> pd.DataFrame:
+    """Fetch standardized_activities joined with calculated_emissions."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT sa.activity_id, sa.batch_id, sa.detected_category,
+                       sa.activity_type, sa.date_occurred, sa.department,
+                       sa.employee_or_entity, sa.confidence_score, sa.status,
+                       sa.raw_payload, ce.total_co2e_kg, ce.total_co2e_tonnes,
+                       ce.calculated_at
+                FROM standardized_activities sa
+                LEFT JOIN calculated_emissions ce ON sa.activity_id = ce.activity_id
+                ORDER BY sa.activity_id DESC;
+                """
+            )
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+    finally:
+        conn.close()
+
+
+def ensure_factor_logs_table():
+    """Create factor_change_logs table if it does not exist yet."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS factor_change_logs (
+                    log_id SERIAL PRIMARY KEY,
+                    factor_id INTEGER NOT NULL REFERENCES emission_factors(factor_id),
+                    activity_type TEXT NOT NULL,
+                    old_factor NUMERIC(12, 6) NOT NULL,
+                    new_factor NUMERIC(12, 6) NOT NULL,
+                    changed_by TEXT NOT NULL,
+                    reason TEXT,
+                    changed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def update_emission_factor(factor_id: int, new_factor: float, changed_by: str, reason: str = ""):
+    """Update an emission factor and log the change in factor_change_logs."""
+    ensure_factor_logs_table()
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT activity_type, co2e_factor FROM emission_factors WHERE factor_id = %s;",
+                (factor_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError(f"Factor ID {factor_id} not found.")
+            activity_type, old_factor = row
+
+            cur.execute(
+                "UPDATE emission_factors SET co2e_factor = %s WHERE factor_id = %s;",
+                (new_factor, factor_id),
+            )
+            cur.execute(
+                """
+                INSERT INTO factor_change_logs
+                    (factor_id, activity_type, old_factor, new_factor, changed_by, reason)
+                VALUES (%s, %s, %s, %s, %s, %s);
+                """,
+                (factor_id, activity_type, old_factor, new_factor, changed_by, reason.strip() or None),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def fetch_factor_change_logs() -> pd.DataFrame:
+    """Fetch all rows from factor_change_logs."""
+    ensure_factor_logs_table()
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT log_id, factor_id, activity_type, old_factor, new_factor,
+                       changed_by, reason, changed_at
+                FROM factor_change_logs
+                ORDER BY changed_at DESC;
+                """
+            )
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+    finally:
+        conn.close()

@@ -1,7 +1,39 @@
 import hashlib
+import re
 import secrets
+from datetime import datetime, timedelta, timezone
+import jwt
 import psycopg2
+from app.config import JWT_SECRET, JWT_EXPIRE_MINUTES
 from app.database import get_connection
+
+
+def create_access_token(user: dict) -> str:
+    """Create a signed JWT token that expires in 30 minutes."""
+    payload = {
+        "user_id": user["user_id"],
+        "full_name": user["full_name"],
+        "email": user["email"],
+        "department": user.get("department"),
+        "role": user.get("role", "employee"),
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=JWT_EXPIRE_MINUTES),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+
+def verify_access_token(token: str):
+    """Verify a JWT token. Returns user dict if valid, or None if expired/invalid."""
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+        return {
+            "user_id": payload["user_id"],
+            "full_name": payload["full_name"],
+            "email": payload["email"],
+            "department": payload.get("department"),
+            "role": payload.get("role", "employee"),
+        }
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
+        return None
 
 
 def _hash_password(password: str, salt: str = None) -> str:
@@ -21,23 +53,39 @@ def _verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
-def register_user(full_name: str, email: str, password: str, department: str = None):
-    """Create a new user in PostgreSQL. Returns (True, user_dict) or (False, error_msg)."""
+def register_user(full_name: str, email: str, password: str, department: str = None, role: str = "employee"):
+    """Validate inputs, block duplicate Gmail accounts, and create a new employee user in PostgreSQL."""
+    full_name = full_name.strip()
     email = email.strip().lower()
-    if not full_name.strip() or not email or not password:
-        return False, "Full name, email, and password are required."
+    role = role.strip().lower() if role else "employee"
+    if role not in {"employee", "user"}:
+        return False, "Public sign-up only supports the 'employee' role."
+
+    if len(full_name) < 2:
+        return False, "Please enter your full name (at least 2 characters)."
+
+    if not re.match(r"^[a-z0-9._%+-]+@gmail\.com$", email):
+        return False, "Please enter a valid Gmail address ending with @gmail.com."
+
+    if len(password) < 6:
+        return False, "Password must be at least 6 characters long."
 
     password_hash = _hash_password(password)
     conn = get_connection()
     try:
         with conn.cursor() as cur:
+            # Explicit duplicate check before inserting
+            cur.execute("SELECT 1 FROM users WHERE email = %s;", (email,))
+            if cur.fetchone():
+                return False, "An account with this Gmail already exists. Please log in instead."
+
             cur.execute(
                 """
-                INSERT INTO users (full_name, email, password_hash, department)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO users (full_name, email, password_hash, department, role)
+                VALUES (%s, %s, %s, %s, %s)
                 RETURNING user_id, full_name, email, department, role;
                 """,
-                (full_name.strip(), email, password_hash, department.strip() if department else None),
+                (full_name, email, password_hash, department.strip() if department else None, role),
             )
             row = cur.fetchone()
         conn.commit()
@@ -50,7 +98,7 @@ def register_user(full_name: str, email: str, password: str, department: str = N
         }
     except psycopg2.IntegrityError:
         conn.rollback()
-        return False, "An account with this email already exists."
+        return False, "An account with this Gmail already exists. Please log in instead."
     finally:
         conn.close()
 
@@ -84,5 +132,36 @@ def authenticate_user(email: str, password: str):
             "department": row[4],
             "role": row[5],
         }
+    finally:
+        conn.close()
+
+
+def authenticate_admin(email: str, password: str):
+    """Verify admin credentials against PostgreSQL (only role='admin' allowed)."""
+    ok, result = authenticate_user(email, password)
+    if not ok:
+        return False, result
+    if result.get("role") != "admin":
+        return False, "Access denied: this account does not have admin privileges."
+    return True, result
+
+
+def ensure_default_admin():
+    """Ensure the default admin account (xyz@gmail.com / 123456) exists in PostgreSQL."""
+    pw_hash = _hash_password("123456")
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO users (full_name, email, password_hash, department, role)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (email) DO UPDATE
+                    SET password_hash = EXCLUDED.password_hash,
+                        role = 'admin';
+                """,
+                ("Admin", "xyz@gmail.com", pw_hash, "Administration", "admin"),
+            )
+        conn.commit()
     finally:
         conn.close()
