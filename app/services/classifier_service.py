@@ -4,9 +4,9 @@ import json
 import joblib
 from google import genai
 from app.config import GEMINI_API_KEY
-from app.ml.train_classifier import train_and_save
+from app.ml.train_classifier import train_and_save, normalize_text
 
-CONFIDENCE_THRESHOLD = 0.55
+CONFIDENCE_THRESHOLD = 0.85
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "ml", "scope3_classifier.joblib")
 
 _ml_model = None
@@ -25,49 +25,78 @@ def _get_ml_model():
 
 
 def _classify_with_ml(df):
-    """Run the trained ML classifier on headers + sample rows. Returns (categories, confidence, reason)."""
+    """Run the trained ML classifier (>=85% confidence gate). Returns (categories, confidence, reason)."""
+    # Guard against datasets where all data cells are empty/NaN
+    non_empty_df = df.dropna(how="all")
+    if non_empty_df.empty:
+        return "Unknown", 0.0, "Dataset contains only null/empty rows."
+
     model = _get_ml_model()
-    classes = list(model.classes_)
+    classes = [str(c) for c in model.classes_]
+    valid_esg = {"Travel", "Commute", "Waste"}
 
-    row_limit = 20 if list(df.columns) == ["document_text"] else 15
-    sample = df.head(row_limit).fillna("")
-    col_text = " ".join(str(c) for c in df.columns.tolist())
+    col_text = normalize_text(" ".join(str(c) for c in df.columns.tolist()))
+    sample = non_empty_df.head(40).fillna("")
 
-    # Check each row individually so mixed-category datasets can detect multiple categories
-    detected = []
-    confidences = []
-    for _, row in sample.iterrows():
-        row_str = f"{col_text} " + " ".join(str(v) for v in row.values)
-        probs = model.predict_proba([row_str])[0]
-        best_idx = probs.argmax()
-        best_prob = float(probs[best_idx])
-        best_cat = classes[best_idx]
-        confidences.append(best_prob)
-        if best_prob >= CONFIDENCE_THRESHOLD and best_cat not in detected:
-            detected.append(best_cat)
-
-    # Also evaluate the combined text of headers + first 5 rows
-    combined_text = f"{col_text} " + sample.head(5).to_string(index=False)
-    combined_probs = model.predict_proba([combined_text])[0]
-    top_idx = combined_probs.argmax()
-    top_prob = float(combined_probs[top_idx])
+    # 1. Whole-table prediction (headers + first 15 non-empty rows)
+    table_body = " ".join(
+        " ".join(str(v) for v in row.values if str(v).strip())
+        for _, row in sample.head(15).iterrows()
+    )
+    combined_str = normalize_text(f"{col_text} {col_text} {table_body}")
+    table_probs = model.predict_proba([combined_str])[0]
+    top_idx = table_probs.argmax()
+    top_prob = float(table_probs[top_idx])
     top_cat = classes[top_idx]
 
-    if not detected and top_prob >= CONFIDENCE_THRESHOLD:
-        detected = [top_cat]
+    # 2. Row-by-row inspection (without diluting rows with mixed headers) to catch multi-category files
+    row_cat_max = {}
+    for _, row in sample.iterrows():
+        vals = [str(v) for v in row.values if str(v).strip()]
+        if not vals:
+            continue
+        row_only_str = normalize_text(" ".join(vals))
+        probs = model.predict_proba([row_only_str])[0]
+        r_idx = probs.argmax()
+        r_prob = float(probs[r_idx])
+        r_cat = classes[r_idx]
+        if r_cat in valid_esg and r_prob >= CONFIDENCE_THRESHOLD:
+            row_cat_max[r_cat] = max(row_cat_max.get(r_cat, 0.0), r_prob)
 
-    max_conf = max([top_prob] + confidences) if confidences else top_prob
+    # Order detected categories consistently
+    ordered_cats = [c for c in ["Travel", "Commute", "Waste"] if c in row_cat_max]
 
-    if detected and max_conf >= CONFIDENCE_THRESHOLD:
-        cats_str = ", ".join(detected)
-        reason = f"Trained ML classifier matched '{cats_str}' with {max_conf:.0%} confidence (threshold {CONFIDENCE_THRESHOLD:.0%})."
-        return cats_str, max_conf, reason
+    # Single-category dataset where headers + rows together pass >= 85%
+    if top_cat in valid_esg and top_prob >= CONFIDENCE_THRESHOLD:
+        if len(ordered_cats) <= 1:
+            return (
+                top_cat,
+                top_prob,
+                f"Trained ML classifier matched '{top_cat}' with {top_prob:.1%} confidence (threshold {CONFIDENCE_THRESHOLD:.0%}).",
+            )
 
-    return "Unknown", max_conf, f"ML confidence too low ({max_conf:.0%} < {CONFIDENCE_THRESHOLD:.0%}); falling back to Gemini."
+    # Multi-category (or strong row-level) match where each detected category passed >= 85%
+    if ordered_cats:
+        avg_conf = sum(row_cat_max[c] for c in ordered_cats) / len(ordered_cats)
+        if avg_conf >= CONFIDENCE_THRESHOLD:
+            cats_str = ", ".join(ordered_cats)
+            return (
+                cats_str,
+                avg_conf,
+                f"Trained ML classifier matched '{cats_str}' with {avg_conf:.1%} confidence (threshold {CONFIDENCE_THRESHOLD:.0%}).",
+            )
+
+    # Out-of-scope dataset confidently rejected by the ML model's 'Unknown' class
+    if top_cat == "Unknown" and top_prob >= CONFIDENCE_THRESHOLD and not ordered_cats:
+        return "Unknown_Confident", top_prob, (
+            f"Trained ML classifier identified non-ESG / out-of-scope data with {top_prob:.1%} confidence."
+        )
+
+    return "Fallback", top_prob, f"ML confidence ({top_prob:.1%}) below {CONFIDENCE_THRESHOLD:.0%} threshold; falling back to Gemini."
 
 
 def _classify_with_gemini(df):
-    """Fallback to Gemini 2.5 Flash when the trained ML model's confidence is below threshold."""
+    """Fallback to Gemini 2.5 Flash when the trained ML model's confidence is below 85%."""
     global _gemini_client
     if _gemini_client is None:
         _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
@@ -108,7 +137,7 @@ Reply ONLY with valid JSON in this exact format, no markdown, no extra text:
         try:
             response = _gemini_client.models.generate_content(
                 model="gemini-2.5-flash",
-                contents=prompt
+                contents=prompt,
             )
             break
         except Exception as e:
@@ -146,10 +175,16 @@ Reply ONLY with valid JSON in this exact format, no markdown, no extra text:
 
 
 def classify_dataset(df):
-    """Classify using the trained ML model first; fall back to Gemini only if confidence < threshold."""
-    cats, conf, ml_reason = _classify_with_ml(df)
-    if cats != "Unknown":
-        return {"categories": cats, "reason": ml_reason}
+    """Classify using the trained ML model (>=85% confidence); fall back to Gemini if uncertain."""
+    if df.dropna(how="all").empty:
+        return {"categories": "Unknown", "reason": "Dataset contains no non-empty activity rows to classify."}
 
-    # Confidence was below threshold — fall back to Gemini
+    cats, conf, ml_reason = _classify_with_ml(df)
+    if cats in {"Travel", "Commute", "Waste"} or "," in cats:
+        return {"categories": cats, "reason": ml_reason, "confidence": round(conf, 4)}
+
+    if cats == "Unknown_Confident":
+        return {"categories": "Unknown", "reason": ml_reason, "confidence": round(conf, 4)}
+
+    # Confidence < 85% — fall back to Gemini
     return _classify_with_gemini(df)
