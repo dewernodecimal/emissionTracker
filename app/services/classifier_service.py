@@ -1,24 +1,82 @@
-from google import genai          # Google Gemini library
-import time                       # for retry waits
-import json                       # to parse the structured JSON response from Gemini
+import os
+import time
+import json
+import joblib
+from google import genai
 from app.config import GEMINI_API_KEY
+from app.ml.train_classifier import train_and_save
 
-client = genai.Client(api_key=GEMINI_API_KEY)   # connect to Google's servers
+CONFIDENCE_THRESHOLD = 0.55
+MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "ml", "scope3_classifier.joblib")
+
+_ml_model = None
+_gemini_client = None
 
 
-def classify_dataset(df):
-    """Classify an uploaded DataFrame into Travel, Commute, Waste, or Unknown with a reason."""
+def _get_ml_model():
+    """Load the trained scikit-learn classifier (trains it if missing)."""
+    global _ml_model
+    if _ml_model is None:
+        if os.path.exists(MODEL_PATH):
+            _ml_model = joblib.load(MODEL_PATH)
+        else:
+            _ml_model = train_and_save(MODEL_PATH)
+    return _ml_model
 
-    # take only the first 5 rows
-    sample = df.head(5)
 
-    # convert the dataframe to plain text so Gemini can read it like a table
+def _classify_with_ml(df):
+    """Run the trained ML classifier on headers + sample rows. Returns (categories, confidence, reason)."""
+    model = _get_ml_model()
+    classes = list(model.classes_)
+
+    row_limit = 20 if list(df.columns) == ["document_text"] else 15
+    sample = df.head(row_limit).fillna("")
+    col_text = " ".join(str(c) for c in df.columns.tolist())
+
+    # Check each row individually so mixed-category datasets can detect multiple categories
+    detected = []
+    confidences = []
+    for _, row in sample.iterrows():
+        row_str = f"{col_text} " + " ".join(str(v) for v in row.values)
+        probs = model.predict_proba([row_str])[0]
+        best_idx = probs.argmax()
+        best_prob = float(probs[best_idx])
+        best_cat = classes[best_idx]
+        confidences.append(best_prob)
+        if best_prob >= CONFIDENCE_THRESHOLD and best_cat not in detected:
+            detected.append(best_cat)
+
+    # Also evaluate the combined text of headers + first 5 rows
+    combined_text = f"{col_text} " + sample.head(5).to_string(index=False)
+    combined_probs = model.predict_proba([combined_text])[0]
+    top_idx = combined_probs.argmax()
+    top_prob = float(combined_probs[top_idx])
+    top_cat = classes[top_idx]
+
+    if not detected and top_prob >= CONFIDENCE_THRESHOLD:
+        detected = [top_cat]
+
+    max_conf = max([top_prob] + confidences) if confidences else top_prob
+
+    if detected and max_conf >= CONFIDENCE_THRESHOLD:
+        cats_str = ", ".join(detected)
+        reason = f"Trained ML classifier matched '{cats_str}' with {max_conf:.0%} confidence (threshold {CONFIDENCE_THRESHOLD:.0%})."
+        return cats_str, max_conf, reason
+
+    return "Unknown", max_conf, f"ML confidence too low ({max_conf:.0%} < {CONFIDENCE_THRESHOLD:.0%}); falling back to Gemini."
+
+
+def _classify_with_gemini(df):
+    """Fallback to Gemini 2.5 Flash when the trained ML model's confidence is below threshold."""
+    global _gemini_client
+    if _gemini_client is None:
+        _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+
+    row_limit = 20 if list(df.columns) == ["document_text"] else 5
+    sample = df.head(row_limit)
     sample_text = sample.to_string(index=False)
-
-    # get just the column names as a comma-separated string
     column_names = ", ".join(df.columns.tolist())
 
-    # prompt for gemini — asks for categories AND a reason, returned as JSON
     prompt = f"""
 You are a carbon emission data classifier.
 
@@ -46,10 +104,9 @@ Reply ONLY with valid JSON in this exact format, no markdown, no extra text:
 {{"categories": "Travel", "reason": "Columns like flight_number and destination indicate business travel data."}}
 """
 
-    # send the prompt to Gemini — retry up to 3 times if the server is busy
     for attempt in range(3):
         try:
-            response = client.models.generate_content(
+            response = _gemini_client.models.generate_content(
                 model="gemini-2.5-flash",
                 contents=prompt
             )
@@ -60,17 +117,13 @@ Reply ONLY with valid JSON in this exact format, no markdown, no extra text:
             else:
                 raise e
 
-    # pull the raw text out of the response
     raw = response.text.strip()
-
-    # Gemini sometimes wraps JSON in markdown code fences — strip them if present
     if raw.startswith("```"):
         raw = raw.split("```")[1]
         if raw.startswith("json"):
             raw = raw[4:]
         raw = raw.strip()
 
-    # parse the JSON response into a Python dict
     try:
         parsed = json.loads(raw)
         categories_raw = parsed.get("categories", "Unknown")
@@ -79,15 +132,24 @@ Reply ONLY with valid JSON in this exact format, no markdown, no extra text:
         categories_raw = "Unknown"
         reason = "Could not parse AI response."
 
-    # validate the categories — keep only known values
     valid = {"Travel", "Commute", "Waste", "Unknown"}
     parts = [p.strip().capitalize() for p in categories_raw.split(",")]
     matched = [p for p in parts if p in valid]
 
     if not matched:
-        return {"categories": "Unknown", "reason": reason}
+        return {"categories": "Unknown", "reason": f"[Gemini Fallback] {reason}"}
 
     return {
         "categories": ", ".join(matched),
-        "reason": reason
+        "reason": f"[Gemini Fallback] {reason}",
     }
+
+
+def classify_dataset(df):
+    """Classify using the trained ML model first; fall back to Gemini only if confidence < threshold."""
+    cats, conf, ml_reason = _classify_with_ml(df)
+    if cats != "Unknown":
+        return {"categories": cats, "reason": ml_reason}
+
+    # Confidence was below threshold — fall back to Gemini
+    return _classify_with_gemini(df)

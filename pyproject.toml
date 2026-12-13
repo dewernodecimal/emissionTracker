@@ -12,4 +12,10 @@ dependencies = [
     "numpy",
     "psycopg2-binary",
     "python-docx",
+    "fastapi",
+    "uvicorn",
+    "python-multipart",
+    "PyJWT",
+    "scikit-learn",
+    "joblib",
 ]
