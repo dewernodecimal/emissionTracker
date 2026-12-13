@@ -1,40 +1,15 @@
-import hashlib
-import io
-import json
 import pandas as pd
-from docx import Document
 from fastapi import APIRouter, File, UploadFile, HTTPException
 from app.database import get_connection
-from app.services.classifier_service import classify_dataset
+from app.services.db_service import (
+    log_upload_batch,
+    fetch_activities_and_emissions,
+    fetch_review_items,
+)
+from app.services.table_service import process_uploaded_bytes
+from app.services.calculation_service import ingest_and_calculate_batch
 
 router = APIRouter(tags=["Ingestion"])
-
-
-def _parse_uploaded_file(filename: str, content: bytes) -> pd.DataFrame:
-    """Parse CSV, Excel, or Word (.docx) bytes into a DataFrame."""
-    buf = io.BytesIO(content)
-    if filename.endswith(".csv"):
-        return pd.read_csv(buf)
-    if filename.endswith((".xlsx", ".xls")):
-        return pd.read_excel(buf)
-    if filename.endswith(".docx"):
-        doc = Document(buf)
-        if doc.tables:
-            all_rows, headers = [], None
-            for table in doc.tables:
-                for i, row in enumerate(table.rows):
-                    cells = [c.text.strip() for c in row.cells]
-                    if i == 0 and headers is None:
-                        headers = cells
-                    elif cells != headers:
-                        all_rows.append(cells)
-            if headers and all_rows:
-                return pd.DataFrame(all_rows, columns=headers)
-        paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-        if paragraphs:
-            return pd.DataFrame({"document_text": paragraphs})
-        return pd.DataFrame()
-    raise HTTPException(status_code=400, detail="Unsupported file type.")
 
 
 @router.get("/batches", summary="List Uploaded Batches")
@@ -45,7 +20,8 @@ def get_upload_batches():
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT batch_id, filename, upload_timestamp, total_records,
-                       file_size_bytes, raw_columns, ingested_by_user
+                       file_size_bytes, raw_columns, ingested_by_user,
+                       detected_category, confidence_score, decided_by
                 FROM upload_batches
                 ORDER BY upload_timestamp DESC;
             """)
@@ -59,6 +35,9 @@ def get_upload_batches():
                 "file_size_bytes": r[4],
                 "raw_columns": r[5],
                 "ingested_by_user": r[6],
+                "category": r[7],
+                "confidence": round(float(r[8]), 3) if r[8] is not None else None,
+                "decided_by": r[9],
             }
             for r in rows
         ]
@@ -66,49 +45,109 @@ def get_upload_batches():
         conn.close()
 
 
-@router.post("/upload", summary="Upload & Classify File")
+def _clean_val(v):
+    return None if (v is None or (isinstance(v, float) and pd.isna(v)) or pd.isna(v)) else v
+
+
+@router.get("/emissions", summary="List Calculated Emissions (Factor Recorded Per Row)")
+def get_calculated_emissions():
+    """Return all calculated Scope 3 emissions with their matched factor_id per row."""
+    df = fetch_activities_and_emissions()
+    if df.empty:
+        return []
+    out = []
+    for _, r in df.iterrows():
+        out.append({
+            "activity_id": int(r["activity_id"]),
+            "batch_id": int(r["batch_id"]),
+            "scope_category": int(r["detected_category"]) if pd.notna(r["detected_category"]) else None,
+            "activity_type": _clean_val(r["activity_type"]),
+            "standard_value": float(r["standard_value"]) if pd.notna(r["standard_value"]) else None,
+            "standard_unit": _clean_val(r["standard_unit"]),
+            "factor_id": int(r["factor_id"]),
+            "co2e_factor": float(r["co2e_factor"]),
+            "total_co2e_kg": float(r["total_co2e_kg"]),
+            "total_co2e_tonnes": float(r["total_co2e_tonnes"]),
+            "date_occurred": str(r["date_occurred"]) if pd.notna(r["date_occurred"]) else None,
+            "department": _clean_val(r["department"]),
+            "employee_or_entity": _clean_val(r["employee_or_entity"]),
+        })
+    return out
+
+
+@router.get("/review", summary="List Unmatched Rows in Review List")
+def get_review_list():
+    """Return all rows where no emission factor matched or unit/value required review."""
+    df = fetch_review_items()
+    if df.empty:
+        return []
+    out = []
+    for _, r in df.iterrows():
+        out.append({
+            "activity_id": int(r["activity_id"]),
+            "batch_id": int(r["batch_id"]),
+            "filename": _clean_val(r["filename"]),
+            "activity_type": _clean_val(r["activity_type"]),
+            "standard_value": float(r["standard_value"]) if pd.notna(r["standard_value"]) else None,
+            "standard_unit": _clean_val(r["standard_unit"]),
+            "review_reason": _clean_val(r["review_reason"]),
+            "raw_payload": r["raw_payload"] if isinstance(r["raw_payload"], dict) else None,
+        })
+    return out
+
+
+import pandas as pd
+
+
+@router.post("/upload", summary="Upload File -> Classify, Map Columns, Convert Units & Calculate CO2e")
 async def upload_and_classify(file: UploadFile = File(...), ingested_by: str = "api_user"):
-    """Upload a CSV, Excel, or Word (.docx) file, classify it with Gemini AI, and log the batch in PostgreSQL."""
+    """Full pipeline: read_tables -> ML/Gemini classify -> fuzzy/Gemini column map -> unit master -> calculate CO2e."""
     content = await file.read()
     if not content:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        raise HTTPException(status_code=400, detail="Uploaded file is empty (0 bytes).")
 
-    df = _parse_uploaded_file(file.filename, content)
-    if df.empty:
-        raise HTTPException(status_code=400, detail="File contains no data.")
-
-    file_hash = hashlib.sha256(content).hexdigest()
-    result = classify_dataset(df)
-
-    conn = get_connection()
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO upload_batches
-                    (filename, total_records, file_size_bytes, file_hash_sha256, raw_columns, ingested_by_user)
-                VALUES (%s, %s, %s, %s, %s::jsonb, %s)
-                RETURNING batch_id;
-                """,
-                (
-                    file.filename,
-                    int(df.shape[0]),
-                    len(content),
-                    file_hash,
-                    json.dumps(df.columns.tolist()),
-                    ingested_by,
-                ),
-            )
-            batch_id = cur.fetchone()[0]
-        conn.commit()
-    finally:
-        conn.close()
+        parsed = process_uploaded_bytes(file.filename, content)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
+    except Exception as err:
+        raise HTTPException(status_code=400, detail=f"Could not parse '{file.filename}': {err}")
+
+    if not parsed["has_table"]:
+        raise HTTPException(status_code=422, detail=parsed["message"])
+
+    df = parsed["primary_df"]
+    clf = parsed["classification"]
+    batch_id = log_upload_batch(
+        file.filename,
+        df,
+        content,
+        ingested_by,
+        detected_category=clf["categories"],
+        confidence_score=clf["confidence"],
+        decided_by=clf["decided_by"],
+    )
+
+    calc_summary = None
+    if clf["categories"] != "Unknown":
+        calc_summary = ingest_and_calculate_batch(
+            batch_id=batch_id,
+            df=df,
+            detected_category=clf["categories"],
+            confidence_score=clf["confidence"],
+        )
 
     return {
         "batch_id": batch_id,
         "filename": file.filename,
-        "rows": int(df.shape[0]),
-        "columns": df.columns.tolist(),
-        "categories": result["categories"],
-        "reason": result["reason"],
+        "tables_found": len(parsed["tables"]),
+        "skipped_title_text": parsed["primary_title"],
+        "headers": df.columns.tolist(),
+        "total_rows": int(df.shape[0]),
+        "rows": df.to_dict(orient="records"),
+        "categories": clf["categories"],
+        "confidence": clf["confidence"],
+        "decided_by": clf["decided_by"],
+        "reason": clf["reason"],
+        "calculation": calc_summary,
     }

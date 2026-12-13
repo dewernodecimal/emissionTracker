@@ -166,12 +166,17 @@ Reply ONLY with valid JSON in this exact format, no markdown, no extra text:
     matched = [p for p in parts if p in valid]
 
     if not matched:
-        return {"categories": "Unknown", "reason": f"[Gemini Fallback] {reason}"}
+        return {"categories": "Unknown", "reason": reason}
 
     return {
         "categories": ", ".join(matched),
-        "reason": f"[Gemini Fallback] {reason}",
+        "reason": reason,
     }
+
+
+def classify_with_gemini_fallback(df):
+    """Public wrapper for Gemini 2.5 Flash fallback when ML confidence is below threshold."""
+    return _classify_with_gemini(df)
 
 
 def classify_dataset(df):

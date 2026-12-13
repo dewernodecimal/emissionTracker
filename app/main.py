@@ -5,9 +5,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import streamlit as st
 import pandas as pd
 import altair as alt
-from docx import Document
 from app.config import MAX_FILE_SIZE_MB, MAX_FILE_SIZE_BYTES
-from app.services.classifier_service import classify_dataset
+from app.services.table_service import process_uploaded_bytes
 from app.services.auth_service import (
     register_user,
     authenticate_user,
@@ -21,8 +20,13 @@ from app.services.db_service import (
     fetch_upload_batches,
     fetch_emission_factors,
     fetch_activities_and_emissions,
+    fetch_review_items,
     update_emission_factor,
     fetch_factor_change_logs,
+)
+from app.services.calculation_service import (
+    ingest_and_calculate_batch,
+    resolve_review_activity,
 )
 
 st.set_page_config(
@@ -282,31 +286,13 @@ def inject_platform_css(is_auth: bool = False):
     )
 
     if is_auth:
-        # Style the right-hand auth container in deep navy (#162A4F) with crisp white inputs, matching the Updapt card
         st.markdown(
             """
             <style>
-            div[data-testid="stHorizontalBlock"] > div:nth-child(2) div[data-testid="stVerticalBlockBorderWrapper"] {
-                background: #162A4F !important;
-                border: 1px solid #1E3A6D !important;
-                border-radius: 16px !important;
-                padding: 18px 20px !important;
-                box-shadow: 0 14px 34px rgba(22, 42, 79, 0.18) !important;
-            }
             div[data-testid="stHorizontalBlock"] > div:nth-child(2) label,
-            div[data-testid="stHorizontalBlock"] > div:nth-child(2) button[data-baseweb="tab"] p,
-            div[data-testid="stHorizontalBlock"] > div:nth-child(2) .stCaption {
-                color: #E2E8F0 !important;
-            }
-            div[data-testid="stHorizontalBlock"] > div:nth-child(2) input {
-                background-color: #FFFFFF !important;
+            div[data-testid="stHorizontalBlock"] > div:nth-child(2) button[data-baseweb="tab"] p {
                 color: #15294E !important;
-                border-radius: 7px !important;
-            }
-            div[data-testid="stHorizontalBlock"] > div:nth-child(2) div[data-baseweb="select"] > div {
-                background-color: #FFFFFF !important;
-                color: #15294E !important;
-                border-radius: 7px !important;
+                font-weight: 500 !important;
             }
             </style>
             """,
@@ -323,58 +309,6 @@ def render_header(eyebrow: str, title: str, subtitle: str):
         """,
         unsafe_allow_html=True,
     )
-
-
-# ── Word (.docx) & File Loaders ──
-def read_docx(file):
-    doc = Document(file)
-    if doc.tables:
-        all_rows, headers = [], None
-        for table in doc.tables:
-            for i, row in enumerate(table.rows):
-                cells = [cell.text.strip() for cell in row.cells]
-                if i == 0 and headers is None:
-                    headers = cells
-                elif cells != headers:
-                    all_rows.append(cells)
-        if headers and all_rows:
-            return pd.DataFrame(all_rows, columns=headers)
-
-    paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-    if paragraphs:
-        return pd.DataFrame({"document_text": paragraphs})
-    return pd.DataFrame()
-
-
-def load_file(file):
-    if file.size == 0:
-        st.warning(f"'{file.name}' is empty. Skipping.")
-        return None
-    if file.size > MAX_FILE_SIZE_BYTES:
-        mb = file.size / (1024 * 1024)
-        st.error(f"'{file.name}' is {mb:.1f} MB — exceeds the {MAX_FILE_SIZE_MB} MB limit.")
-        return None
-    try:
-        if file.name.endswith(".csv"):
-            df = pd.read_csv(file)
-        elif file.name.endswith((".xlsx", ".xls")):
-            df = pd.read_excel(file)
-        elif file.name.endswith(".docx"):
-            df = read_docx(file)
-        else:
-            st.error(f"'{file.name}' is not a supported file type.")
-            return None
-    except Exception as e:
-        st.error(f"Could not read '{file.name}'. It may be corrupted. Error: {e}")
-        return None
-
-    if df.empty:
-        st.warning(f"'{file.name}' contains no data. Skipping.")
-        return None
-    if len(df.columns) == 0:
-        st.warning(f"'{file.name}' has no columns. Skipping.")
-        return None
-    return df
 
 
 def _complete_login(user_dict: dict):
@@ -413,25 +347,20 @@ def show_auth_page():
 
     with right_col:
         with st.container(border=True):
-            login_tab, signup_tab, admin_tab = st.tabs(
-                ["Employee Login", "Sign Up", "Admin Login"]
-            )
+            login_tab, signup_tab = st.tabs(["Login", "Sign Up"])
 
             with login_tab:
                 with st.form("login_form"):
                     email = st.text_input("Work Email *", placeholder="john.smith@gmail.com")
                     password = st.text_input("Password *", type="password", placeholder="Enter your password")
-                    submitted = st.form_submit_button("Sign In", use_container_width=True, type="primary")
+                    submitted = st.form_submit_button("Login", use_container_width=True, type="primary")
                     if submitted:
                         if not email.strip().lower().endswith("@gmail.com"):
                             st.error("Please enter a valid @gmail.com address.")
                         else:
                             ok, result = authenticate_user(email, password)
                             if ok:
-                                if result.get("role") == "admin":
-                                    st.error("Invalid email or password.")
-                                else:
-                                    _complete_login(result)
+                                _complete_login(result)
                             else:
                                 st.error(result)
 
@@ -443,10 +372,6 @@ def show_auth_page():
                     with c_n2:
                         last_name = st.text_input("Last Name *", placeholder="Smith")
                     email = st.text_input("Work Email *", placeholder="john.smith@gmail.com")
-                    department = st.selectbox(
-                        "Department",
-                        ["", "IT", "Operations", "HR", "Sales", "Finance"],
-                    )
                     c_pw1, c_pw2 = st.columns(2)
                     with c_pw1:
                         password = st.text_input("Password *", type="password", placeholder="Min. 6 characters")
@@ -458,37 +383,30 @@ def show_auth_page():
                         if password != confirm_pw:
                             st.error("Passwords do not match.")
                         else:
-                            ok, result = register_user(full_name, email, password, department, role="employee")
+                            ok, result = register_user(full_name, email, password, None, role="employee")
                             if ok:
                                 _complete_login(result)
                             else:
                                 st.error(result)
 
-            with admin_tab:
-                st.caption("Authorized administrator access only.")
-                with st.form("admin_login_form"):
-                    admin_email = st.text_input("Administrator Email *", placeholder="xyz@gmail.com")
-                    admin_password = st.text_input("Password *", type="password", placeholder="Enter admin password")
-                    admin_submitted = st.form_submit_button("Admin Sign In", use_container_width=True, type="primary")
-                    if admin_submitted:
-                        ok, result = authenticate_admin(admin_email, admin_password)
-                        if ok:
-                            _complete_login(result)
-                        else:
-                            st.error(result)
-
 
 # ── Detail Drawers (Popups) ──
 @st.dialog("Upload Batch Details")
 def show_batch_details(row):
-    c1, c2 = st.columns(2)
-    c1.metric("Batch ID", f"#{row['batch_id']}")
-    c2.metric("Total Records", row["total_records"])
-    st.markdown(f"**Filename:** `{row['filename']}`")
-    st.markdown(f"**File Size:** `{row['file_size_bytes']:,}` bytes")
-    st.markdown(f"**Uploaded At:** {row['upload_timestamp']}")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Batch", f"#{row['batch_id']}")
+    c2.metric("Category", row.get("detected_category") or "—")
+    conf_val = row.get("confidence_score")
+    c3.metric("Confidence", f"{float(conf_val):.0%}" if pd.notna(conf_val) and conf_val is not None else "—")
+    ts_str = pd.to_datetime(row["upload_timestamp"]).strftime("%d %b %Y · %I:%M %p") if row.get("upload_timestamp") else "—"
+    st.markdown(f"**File Name:** {row['filename']}")
+    st.markdown(f"**Total Records:** {int(row['total_records']):,} rows")
+    st.markdown(f"**File Size:** {row['file_size_bytes'] / 1024:.1f} KB ({row['file_size_bytes']:,} bytes)")
+    if row.get("decided_by"):
+        st.markdown(f"**Classified By:** {str(row['decided_by']).replace('_', ' ').title()}")
+    st.markdown(f"**Uploaded On:** {ts_str}")
     st.markdown(f"**SHA-256 Fingerprint:** `{row['file_hash_sha256']}`")
-    st.markdown("**Detected Schema Columns:**")
+    st.markdown("**Detected Columns:**")
     st.json(row["raw_columns"])
 
 
@@ -496,25 +414,54 @@ def show_batch_details(row):
 def show_factor_details(row):
     c1, c2 = st.columns(2)
     c1.metric("Scope Category", f"Category {row['scope_category']}")
-    c2.metric("CO₂e Factor", f"{row['co2e_factor']} kg/{row['unit']}")
-    st.markdown(f"**Category Name:** {row['category_name']}")
-    st.markdown(f"**Activity Join Key:** `{row['activity_type']}`")
-    st.markdown(f"**Repository Source:** {row['source_name']} ({row['version_year']})")
+    c2.metric("CO₂e Factor", f"{float(row['co2e_factor']):.4f} kg / {row['unit']}")
+    st.markdown(f"**Category:** {row['category_name']}")
+    st.markdown(f"**Activity Type:** {str(row['activity_type']).replace('_', ' ').title()}")
+    st.markdown(f"**Source Repository:** {row['source_name']} ({row['version_year']})")
     if row.get("url"):
         st.markdown(f"**Official Reference:** {row['url']}")
 
 
 @st.dialog("Activity & Emission Details")
 def show_activity_details(row):
-    c1, c2 = st.columns(2)
-    c1.metric("Activity ID", f"#{row['activity_id']}")
-    c2.metric("Calculated CO₂e", f"{row['total_co2e_kg']} kg")
-    st.markdown(f"**Batch ID:** `#{row['batch_id']}`  ·  **Category:** Scope 3 Cat {row['detected_category']}")
-    st.markdown(f"**Activity Type:** `{row['activity_type']}`  ·  **Date:** {row['date_occurred']}")
-    st.markdown(f"**Department:** {row['department']}  ·  **Entity:** {row['employee_or_entity']}")
-    st.markdown(f"**Status:** `{row['status']}`  ·  **AI Confidence:** `{row['confidence_score']}`")
-    st.markdown("**Raw Row Payload:**")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Activity", f"#{row['activity_id']}")
+    c2.metric("Factor Recorded", f"#{row['factor_id']} ({float(row['co2e_factor']):.4f})")
+    c3.metric("Calculated CO₂e", f"{float(row['total_co2e_kg'] or 0):,.2f} kg")
+    std_v = float(row["standard_value"] or 0)
+    std_u = row.get("standard_unit") or ""
+    fac_v = float(row["co2e_factor"] or 0)
+    st.markdown(f"**Calculation:** `{std_v:,.2f} {std_u} × {fac_v:.4f} kg/{row.get('factor_unit', std_u)} = {float(row['total_co2e_kg'] or 0):,.4f} kg CO₂e`")
+    st.markdown(f"**Batch:** #{row['batch_id']}  ·  **Category:** Scope 3 Category {row['detected_category']}")
+    st.markdown(f"**Activity Type:** {str(row['activity_type']).replace('_', ' ').title()}  ·  **Date:** {row['date_occurred'] or '—'}")
+    st.markdown(f"**Department:** {row['department'] or '—'}  ·  **Entity:** {row['employee_or_entity'] or '—'}")
+    st.markdown("**Original Row Data:**")
     st.json(row["raw_payload"] or {})
+
+
+@st.dialog("Resolve Review List Item")
+def show_review_details(row):
+    st.markdown(f"**Activity #{row['activity_id']}** from `{row['filename']}` (Batch #{row['batch_id']})")
+    st.warning(f"Reason routed to review: {row['review_reason']}")
+    st.markdown("**Original Row Data:**")
+    st.json(row["raw_payload"] or {})
+
+    df_fac = fetch_emission_factors()
+    if not df_fac.empty:
+        st.divider()
+        st.markdown("##### Assign Emission Factor & Calculate")
+        with st.form(f"resolve_form_{row['activity_id']}"):
+            fac_opts = {
+                f"#{r['factor_id']} · Cat {r['scope_category']} · {str(r['activity_type']).replace('_', ' ').title()} ({float(r['co2e_factor']):.4f} kg/{r['unit']})": int(r["factor_id"])
+                for _, r in df_fac.iterrows()
+            }
+            chosen_label = st.selectbox("Select Matching Emission Factor", list(fac_opts.keys()))
+            default_val = float(row["standard_value"]) if pd.notna(row["standard_value"]) and row["standard_value"] is not None and float(row["standard_value"]) >= 0 else 0.0
+            std_val = st.number_input("Standardized Value (in factor's unit)", min_value=0.0, value=default_val, format="%.4f")
+            if st.form_submit_button("Approve & Calculate CO₂e", type="primary", use_container_width=True):
+                resolve_review_activity(int(row["activity_id"]), fac_opts[chosen_label], std_val)
+                st.success("Row calculated and moved to Activities & Emissions!")
+                st.rerun()
 
 
 # ── Dashboard View ──
@@ -589,6 +536,7 @@ def show_dashboard():
             if not df_act.empty and df_act["total_co2e_kg"].fillna(0).sum() > 0:
                 cat_names = {5: "Cat 5 · Waste", 6: "Cat 6 · Travel", 7: "Cat 7 · Commute"}
                 chart_df = df_act.copy()
+                chart_df["total_co2e_kg"] = pd.to_numeric(chart_df["total_co2e_kg"], errors="coerce").fillna(0.0)
                 chart_df["Category"] = chart_df["detected_category"].map(cat_names).fillna("Other")
                 grouped = chart_df.groupby("Category", as_index=False)["total_co2e_kg"].sum()
                 y_col, y_title = "total_co2e_kg:Q", "Total CO₂e (kg)"
@@ -681,7 +629,6 @@ with st.sidebar:
     )
 
     role_txt = "Admin" if is_admin else "Employee"
-    dept_html = f"<div style='font-size:11px;opacity:0.75;margin-top:3px;'>Dept: {user['department']}</div>" if user.get("department") else ""
     st.markdown(
         f"""
         <div class="sidebar-user-box">
@@ -690,20 +637,28 @@ with st.sidebar:
                 <span class="role-badge">{role_txt}</span>
             </div>
             <div style="font-size:11.5px;opacity:0.8;">{user['email']}</div>
-            {dept_html}
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    nav_options = [
-        "Dashboard",
-        "Upload & Classify",
-        "Upload Batches",
-        "Activities & Emissions",
-    ]
     if is_admin:
-        nav_options.extend(["Emission Factors", "Factor Change Logs"])
+        nav_options = [
+            "Emission Factors",
+            "Factor Change Logs",
+            "Review List",
+            "Dashboard",
+            "Upload Batches",
+            "Activities & Emissions",
+        ]
+    else:
+        nav_options = [
+            "Dashboard",
+            "Upload & Classify",
+            "Activities & Emissions",
+            "Review List",
+            "Upload Batches",
+        ]
 
     page = st.radio("NAVIGATION", nav_options)
     st.write("")
@@ -731,83 +686,182 @@ elif page == "Upload & Classify":
         )
 
     if uploaded_files:
+        processed_cache = st.session_state.setdefault("processed_uploads", {})
+
         for file in uploaded_files:
+            if file.size == 0:
+                st.warning(f"'{file.name}' is empty (0 bytes). Skipping.")
+                continue
+            if file.size > MAX_FILE_SIZE_BYTES:
+                mb = file.size / (1024 * 1024)
+                st.error(f"'{file.name}' is {mb:.1f} MB — exceeds the {MAX_FILE_SIZE_MB} MB limit.")
+                continue
+
+            upload_key = getattr(file, "file_id", f"{file.name}_{file.size}")
             file_bytes = file.getvalue()
-            df = load_file(file)
 
-            if df is not None:
-                with st.container(border=True):
-                    st.markdown(f"#### {file.name}")
-
-                    batch_pill = ""
+            if upload_key not in processed_cache:
+                with st.spinner(f"Processing '{file.name}' (table extraction, classification, column mapping & CO₂e calculation)..."):
                     try:
-                        batch_id = log_upload_batch(file.name, df, file_bytes, user["email"])
-                        batch_pill = f"<span class='meta-pill'>Batch #{batch_id}</span>"
-                    except Exception as db_err:
-                        st.warning(f"Could not log batch to database: {db_err}")
+                        parsed = process_uploaded_bytes(file.name, file_bytes)
+                    except Exception as err:
+                        st.error(f"Could not parse '{file.name}': {err}")
+                        continue
 
+                    batch_id = None
+                    calc_summary = None
+                    if parsed["has_table"]:
+                        df_tmp = parsed["primary_df"]
+                        clf_tmp = parsed["classification"]
+                        try:
+                            batch_id = log_upload_batch(
+                                file.name,
+                                df_tmp,
+                                file_bytes,
+                                user["email"],
+                                detected_category=clf_tmp["categories"],
+                                confidence_score=clf_tmp["confidence"],
+                                decided_by=clf_tmp["decided_by"],
+                            )
+                            if clf_tmp["categories"] != "Unknown":
+                                calc_summary = ingest_and_calculate_batch(
+                                    batch_id=batch_id,
+                                    df=df_tmp,
+                                    detected_category=clf_tmp["categories"],
+                                    confidence_score=clf_tmp["confidence"],
+                                )
+                        except Exception as db_err:
+                            st.warning(f"Database logging error: {db_err}")
+
+                    processed_cache[upload_key] = {
+                        "parsed": parsed,
+                        "batch_id": batch_id,
+                        "calc_summary": calc_summary,
+                    }
+
+            cached = processed_cache[upload_key]
+            parsed = cached["parsed"]
+            batch_id = cached["batch_id"]
+            calc_summary = cached["calc_summary"]
+
+            with st.container(border=True):
+                st.markdown(f"#### {file.name}")
+
+                if not parsed["has_table"]:
+                    st.warning(parsed["message"])
+                    continue
+
+                df = parsed["primary_df"]
+                all_tables = parsed["tables"]
+                clf = parsed["classification"]
+
+                batch_pill = f"<span class='meta-pill'>Batch #{batch_id}</span>" if batch_id else ""
+                tables_pill = (
+                    f"<span class='meta-pill'>{len(all_tables)} tables extracted</span>"
+                    if len(all_tables) > 1
+                    else ""
+                )
+                st.markdown(
+                    f"""
+                    <div style="margin: 6px 0 10px 0;">
+                        {batch_pill}
+                        <span class="meta-pill">{file.size / 1024:.1f} KB</span>
+                        <span class="meta-pill">{df.shape[0]} rows</span>
+                        <span class="meta-pill">{df.shape[1]} columns</span>
+                        {tables_pill}
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                if parsed["primary_title"]:
+                    st.caption(f"Skipped title rows above header: *{parsed['primary_title']}*")
+
+                if st.toggle("Preview Extracted Table", value=True, key=f"preview_{upload_key}"):
+                    if len(all_tables) == 1:
+                        st.dataframe(df, use_container_width=True, hide_index=True)
+                    else:
+                        tab_labels = [f"Table {t['index']} ({len(t['df'])} rows)" for t in all_tables]
+                        t_tabs = st.tabs(tab_labels)
+                        for t_tab, t_info in zip(t_tabs, all_tables):
+                            with t_tab:
+                                if t_info["title"]:
+                                    st.caption(f"Skipped title rows: *{t_info['title']}*")
+                                st.dataframe(t_info["df"], use_container_width=True, hide_index=True)
+
+                category = clf["categories"]
+                conf_pct = f"{float(clf['confidence']):.1%}" if clf.get("confidence") is not None else "—"
+                reason = clf["reason"]
+
+                badge_styles = {
+                    "Travel": ("cat-travel", "Category 6 · Business Travel"),
+                    "Commute": ("cat-commute", "Category 7 · Employee Commuting"),
+                    "Waste": ("cat-waste", "Category 5 · Waste Generated in Operations"),
+                }
+
+                conf_pill_html = (
+                    f"<span class='meta-pill' style='padding:7px 12px;font-weight:600;color:#15294E;'>"
+                    f"Confidence: {conf_pct}</span>"
+                )
+
+                detected = [c.strip() for c in category.split(",")]
+                if category == "Unknown" or not detected:
+                    st.markdown(f"<div style='margin:6px 0;'>{conf_pill_html}</div>", unsafe_allow_html=True)
+                    st.warning("Category: Unknown — could not map this file to Scope 3 Categories 5, 6, or 7.")
+                else:
+                    badges_html = "".join(
+                        f"<span class='cat-badge {badge_styles[c][0]}'>{badge_styles[c][1]}</span>"
+                        for c in detected
+                        if c in badge_styles
+                    )
+                    st.markdown(f"<div>{badges_html}{conf_pill_html}</div>", unsafe_allow_html=True)
+                    if len(detected) > 1:
+                        st.caption("Multi-category dataset detected — contains mixed Scope 3 records.")
+
+                if reason:
                     st.markdown(
-                        f"""
-                        <div style="margin: 6px 0 12px 0;">
-                            {batch_pill}
-                            <span class="meta-pill">{file.size / 1024:.1f} KB</span>
-                            <span class="meta-pill">{df.shape[0]} rows</span>
-                            <span class="meta-pill">{df.shape[1]} columns</span>
-                        </div>
-                        """,
+                        f"<div class='reason-box'><b>Classification Rationale:</b> {reason}</div>",
                         unsafe_allow_html=True,
                     )
 
-                    if st.toggle("Preview Data", key=f"preview_{file.name}"):
-                        st.dataframe(df.head(10), use_container_width=True, hide_index=True)
+                if calc_summary:
+                    st.write("")
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Calculated Rows", calc_summary["calculated_rows"])
+                    m2.metric("Total CO₂e Calculated", f"{calc_summary['total_co2e_kg']:,.2f} kg")
+                    m3.metric("Routed to Review List", calc_summary["review_rows"])
 
-                    with st.spinner("Classifying dataset..."):
-                        try:
-                            result = classify_dataset(df)
-                            category = result["categories"]
-                            reason = result["reason"]
-                        except Exception as e:
-                            category, reason = "Unknown", ""
-                            st.error(f"AI classification failed: {e}")
-
-                    badge_styles = {
-                        "Travel": ("cat-travel", "Category 6 · Business Travel"),
-                        "Commute": ("cat-commute", "Category 7 · Employee Commuting"),
-                        "Waste": ("cat-waste", "Category 5 · Waste Generated in Operations"),
-                    }
-
-                    detected = [c.strip() for c in category.split(",")]
-                    if category == "Unknown" or not detected:
-                        st.warning("Could not map this file to Scope 3 Categories 5, 6, or 7.")
-                    else:
-                        badges_html = "".join(
-                            f"<span class='cat-badge {badge_styles[c][0]}'>{badge_styles[c][1]}</span>"
-                            for c in detected
-                            if c in badge_styles
-                        )
-                        st.markdown(f"<div>{badges_html}</div>", unsafe_allow_html=True)
-                        if len(detected) > 1:
-                            st.caption("Multi-category dataset detected — contains mixed Scope 3 records.")
-
-                    if reason:
-                        st.markdown(
-                            f"<div class='reason-box'><b>Classification Rationale:</b> {reason}</div>",
-                            unsafe_allow_html=True,
-                        )
+                    if st.toggle("Show Column Mapping", value=False, key=f"colmap_{upload_key}"):
+                        mapped_pairs = [
+                            {"Standard Schema Field": k.replace("_", " ").title(), "Matched File Column": v or "—"}
+                            for k, v in calc_summary["column_mapping"].items()
+                        ]
+                        st.dataframe(pd.DataFrame(mapped_pairs), use_container_width=True, hide_index=True)
 
 elif page == "Upload Batches":
     render_header(
         "Source File Audit",
         "Upload Batches",
-        "Select any row to inspect its SHA-256 fingerprint, size, and detected column schema.",
+        "Select any row to inspect its SHA-256 fingerprint, size, category, confidence, and detected column schema.",
     )
     df_batches = fetch_upload_batches()
     with st.container(border=True):
         if df_batches.empty:
             st.info("No upload batches logged yet.")
         else:
+            display_batches = pd.DataFrame({
+                "Batch #": df_batches["batch_id"].apply(lambda x: f"#{x}"),
+                "File Name": df_batches["filename"],
+                "Category": df_batches["detected_category"].fillna("—"),
+                "Confidence": df_batches["confidence_score"].apply(
+                    lambda c: f"{float(c):.0%}" if pd.notna(c) and c is not None else "—"
+                ),
+                "Records": df_batches["total_records"].apply(lambda x: f"{int(x):,} rows"),
+                "File Size": df_batches["file_size_bytes"].apply(lambda b: f"{b / 1024:.1f} KB"),
+                "Uploaded On": pd.to_datetime(df_batches["upload_timestamp"]).dt.strftime("%d %b %Y · %I:%M %p"),
+            })
             event = st.dataframe(
-                df_batches[["batch_id", "filename", "total_records", "file_size_bytes", "upload_timestamp"]],
+                display_batches,
                 use_container_width=True,
                 hide_index=True,
                 on_select="rerun",
@@ -818,17 +872,30 @@ elif page == "Upload Batches":
 
 elif page == "Activities & Emissions":
     render_header(
-        "Normalized Ledger",
+        "Results Ledger",
         "Standardized Activities & Calculated Emissions",
-        "Select any record to inspect its normalized fields, confidence score, and raw JSON payload.",
+        "Every calculated row records its exact emission factor ID, converted standard value, and CO₂e output.",
     )
     df_act = fetch_activities_and_emissions()
     with st.container(border=True):
         if df_act.empty:
-            st.info("No standardized activities or calculated emissions recorded yet.")
+            st.info("No calculated emissions recorded yet. Upload an activity file in Upload & Classify.")
         else:
+            display_act = pd.DataFrame({
+                "Activity #": df_act["activity_id"].apply(lambda x: f"#{x}"),
+                "Batch #": df_act["batch_id"].apply(lambda x: f"#{x}"),
+                "Scope": df_act["detected_category"].apply(lambda c: f"Category {c}"),
+                "Activity Type": df_act["activity_type"].astype(str).str.replace("_", " ").str.title(),
+                "Standard Value": df_act.apply(
+                    lambda r: f"{float(r['standard_value'] or 0):,.2f} {r['standard_unit'] or ''}", axis=1
+                ),
+                "Factor Recorded": df_act.apply(
+                    lambda r: f"#{r['factor_id']} ({float(r['co2e_factor']):.4f} kg/{r['factor_unit']})", axis=1
+                ),
+                "Total CO₂e": df_act["total_co2e_kg"].fillna(0).apply(lambda v: f"{float(v):,.2f} kg"),
+            })
             event = st.dataframe(
-                df_act[["activity_id", "batch_id", "detected_category", "activity_type", "date_occurred", "total_co2e_kg"]],
+                display_act,
                 use_container_width=True,
                 hide_index=True,
                 on_select="rerun",
@@ -836,6 +903,40 @@ elif page == "Activities & Emissions":
             )
             if event.selection.rows:
                 show_activity_details(df_act.iloc[event.selection.rows[0]].to_dict())
+
+elif page == "Review List":
+    render_header(
+        "Exception Handling",
+        "Review List (Unmatched or Incomplete Rows)",
+        "Rows where no emission factor matched or the numeric value/unit needed manual verification. Click any row to assign a factor.",
+    )
+    df_rev = fetch_review_items()
+    with st.container(border=True):
+        if df_rev.empty:
+            st.success("Review List is clear — all ingested activity rows matched an emission factor.")
+        else:
+            display_rev = pd.DataFrame({
+                "Activity #": df_rev["activity_id"].apply(lambda x: f"#{x}"),
+                "Batch #": df_rev["batch_id"].apply(lambda x: f"#{x}"),
+                "File Name": df_rev["filename"],
+                "Raw Activity": df_rev["activity_type"],
+                "Converted Value": df_rev.apply(
+                    lambda r: f"{float(r['standard_value']):,.2f} {r['standard_unit'] or ''}"
+                    if pd.notna(r["standard_value"]) and r["standard_value"] is not None
+                    else "—",
+                    axis=1,
+                ),
+                "Reason for Review": df_rev["review_reason"],
+            })
+            event = st.dataframe(
+                display_rev,
+                use_container_width=True,
+                hide_index=True,
+                on_select="rerun",
+                selection_mode="single-row",
+            )
+            if event.selection.rows:
+                show_review_details(df_rev.iloc[event.selection.rows[0]].to_dict())
 
 elif page == "Emission Factors" and is_admin:
     render_header(
@@ -848,8 +949,16 @@ elif page == "Emission Factors" and is_admin:
         if df_fac.empty:
             st.info("No emission factors found.")
         else:
+            display_fac = pd.DataFrame({
+                "Factor #": df_fac["factor_id"].apply(lambda x: f"#{x}"),
+                "Scope": df_fac["scope_category"].apply(lambda c: f"Category {c}"),
+                "Category": df_fac["category_name"],
+                "Activity Type": df_fac["activity_type"].astype(str).str.replace("_", " ").str.title(),
+                "Unit": df_fac["unit"],
+                "CO₂e Factor": df_fac["co2e_factor"].apply(lambda v: f"{float(v):.4f} kg"),
+            })
             event = st.dataframe(
-                df_fac[["factor_id", "scope_category", "category_name", "activity_type", "unit", "co2e_factor"]],
+                display_fac,
                 use_container_width=True,
                 hide_index=True,
                 on_select="rerun",
@@ -865,7 +974,7 @@ elif page == "Emission Factors" and is_admin:
             st.caption("Updates are written to PostgreSQL and logged in Factor Change Logs.")
             with st.form("edit_factor_form"):
                 factor_options = {
-                    f"#{r['factor_id']} · {r['activity_type']} (Current: {r['co2e_factor']} kg/{r['unit']})": int(r["factor_id"])
+                    f"#{r['factor_id']} · {str(r['activity_type']).replace('_', ' ').title()} (Current: {float(r['co2e_factor']):.4f} kg / {r['unit']})": int(r["factor_id"])
                     for _, r in df_fac.iterrows()
                 }
                 c_f1, c_f2 = st.columns([2, 1])
@@ -890,4 +999,14 @@ elif page == "Factor Change Logs" and is_admin:
         if df_logs.empty:
             st.info("No emission factor changes have been logged yet.")
         else:
-            st.dataframe(df_logs, use_container_width=True, hide_index=True)
+            display_logs = pd.DataFrame({
+                "Log #": df_logs["log_id"].apply(lambda x: f"#{x}"),
+                "Factor #": df_logs["factor_id"].apply(lambda x: f"#{x}"),
+                "Activity Type": df_logs["activity_type"].astype(str).str.replace("_", " ").str.title(),
+                "Previous Value": df_logs["old_factor"].apply(lambda v: f"{float(v):.4f} kg"),
+                "Updated Value": df_logs["new_factor"].apply(lambda v: f"{float(v):.4f} kg"),
+                "Updated By": df_logs["changed_by"],
+                "Justification": df_logs["reason"].fillna("—"),
+                "Updated On": pd.to_datetime(df_logs["changed_at"]).dt.strftime("%d %b %Y · %I:%M %p"),
+            })
+            st.dataframe(display_logs, use_container_width=True, hide_index=True)

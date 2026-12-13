@@ -1,0 +1,313 @@
+"""Deterministic Factor Lookup, Emissions Calculation, and Review List Routing.
+
+1. Maps each row using column_mapper (Fuzzy match -> Gemini fallback)
+2. Cleans & converts units via unit_converter (UNIT_MASTER)
+3. Matches normalized activity_type against PostgreSQL emission_factors (Factor Master)
+4. Computes Value x Emission Factor -> writes factor_id & CO2e per row into calculated_emissions
+5. Routes any row with missing/invalid value or unmatched factor into Review List (status='needs_review')
+"""
+import json
+import re
+import pandas as pd
+from app.database import get_connection
+from app.services.column_mapper import map_columns
+from app.services.unit_converter import clean_and_convert_unit, clean_date
+
+CATEGORY_TO_SCOPE = {"Waste": 5, "Travel": 6, "Commute": 7}
+DISTANCE_UNITS = {"km", "passenger-km"}
+
+
+def _infer_row_category(default_cat: str, raw_type: str, raw_sub: str) -> str:
+    """Allow mixed-category sheets to route individual rows accurately."""
+    txt = f"{raw_type} {raw_sub}".lower()
+    if any(w in txt for w in ("landfill", "compost", "recycl", "inciner", "garbage", "trash", "waste", "msw")):
+        return "Waste"
+    if any(w in txt for w in ("flight", "indigo", "air india", "vistara", "hotel", "pnr", "room night")):
+        return "Travel"
+    if any(w in txt for w in ("commute", "wfh", "work from home", "metro", "carpool", "two wheeler", "2-wheeler")):
+        return "Commute"
+    if default_cat in CATEGORY_TO_SCOPE:
+        return default_cat
+    # Fallback first listed category if default_cat was comma-separated like "Travel, Waste"
+    for part in [p.strip() for p in str(default_cat).split(",")]:
+        if part in CATEGORY_TO_SCOPE:
+            return part
+    return "Unknown"
+
+
+def normalize_activity_key(
+    category: str,
+    raw_type: str,
+    raw_subtype: str,
+    std_val: float | None,
+    std_unit: str | None,
+    mapped_type_col: str = "",
+) -> tuple[str | None, str | None]:
+    """Deterministically resolve raw row strings to an emission_factors.activity_type join key."""
+    t_low = str(raw_type or "").strip().lower()
+    s_low = str(raw_subtype or "").strip().lower()
+    combined = f"{t_low} {s_low}".strip()
+    col_low = str(mapped_type_col or "").strip().lower()
+
+    if not combined and col_low not in {"airline", "carrier", "flight no", "flight number", "outbound flight"}:
+        return None, "Missing activity type / mode"
+
+    # ── Category 5: Waste Generated in Operations ──
+    if category == "Waste":
+        if any(k in combined for k in ("compost", "vermicompost", "anaerobic", "biogas", "windrow", "biobin")):
+            return "compost_food", None
+        if any(k in combined for k in ("inciner", "autoclave", "energy recovery", "burn")):
+            return "incineration", None
+        if any(k in combined for k in ("recycl", "shred", "pulp", "mrf", "reprocess")):
+            if any(p in combined for p in ("paper", "cardboard", "carton", "corrugated")):
+                return "recycling_paper", None
+            return "recycling_mixed", None
+        if any(k in combined for k in ("landfill", "dump", "municipal landfill", "black bag", "disposed")):
+            return "landfill_mixed", None
+        return None, f"No matching waste disposal factor for '{combined or 'unspecified'}'"
+
+    # ── Category 6: Business Travel ──
+    if category == "Travel":
+        if std_unit == "room-night" or any(k in combined for k in ("hotel", "lodging", "accommodation", "room night")):
+            return "hotel_stay", None
+
+        is_flight = (
+            any(k in combined for k in (
+                "flight", "air", "indigo", "vistara", "spicejet", "akasa",
+                "emirates", "lufthansa", "qatar", "british airways", "united", "delta",
+            ))
+            or bool(re.search(r"\b[a-z0-9]{2}\s*-\s*\d{2,4}\b", t_low))
+            or col_low in {"airline", "carrier", "flight no", "flight number", "outbound flight"}
+        )
+        if is_flight:
+            dist = std_val or 0.0
+            if dist < 1500:
+                return "flight_short", None
+            if dist <= 3700:
+                return "flight_medium", None
+            return "flight_long", None
+
+        if any(k in combined for k in ("train", "rail", "irctc", "express", "vande bharat", "shatabdi", "eurostar")):
+            return "rail", None
+
+        if any(k in combined for k in ("car", "cab", "taxi", "uber", "ola", "rental", "sedan", "suv")):
+            return "rental_car", None
+
+        return None, f"No matching travel factor for '{raw_type or raw_subtype}'"
+
+    # ── Category 7: Employee Commuting ──
+    if category == "Commute":
+        if any(k in combined for k in ("bike", "bicycle", "cycle", "walk", "wfh", "work from home")):
+            return "bike", None
+        if any(k in combined for k in ("metro", "subway", "local train", "suburban")):
+            return "metro", None
+        if any(k in combined for k in ("bus", "shuttle", "bmtc", "best", "dtc")):
+            return "bus", None
+        if any(k in combined for k in ("2-wheeler", "2 wheeler", "two wheeler", "motorcycle", "motorbike", "scooter", "moped")):
+            return "two_wheeler", None
+        if any(k in combined for k in ("auto", "rickshaw")):
+            return "auto_rickshaw", None
+        if any(k in combined for k in ("ev", "electric")) or t_low == "ev":
+            return "car_ev", None
+        if "diesel" in combined:
+            return "car_diesel", None
+        if any(k in combined for k in ("petrol", "car", "cng", "hybrid", "hatchback", "sedan", "carpool")):
+            return "car_petrol", None
+
+        return None, f"No matching commute factor for '{raw_type or raw_subtype}'"
+
+    return None, "File category is Unknown — cannot match Scope 3 factor"
+
+
+def _load_factor_master(conn) -> dict:
+    """Load Factor Master from PostgreSQL: activity_type -> (factor_id, scope_category, unit, float_factor)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT factor_id, scope_category, activity_type, unit, co2e_factor FROM emission_factors;"
+        )
+        rows = cur.fetchall()
+    return {
+        str(r[2]): {
+            "factor_id": int(r[0]),
+            "scope_category": int(r[1]),
+            "unit": str(r[3]),
+            "co2e_factor": float(r[4]),
+        }
+        for r in rows
+    }
+
+
+def _units_compatible(std_unit: str, factor_unit: str) -> bool:
+    if std_unit == factor_unit:
+        return True
+    if std_unit in DISTANCE_UNITS and factor_unit in DISTANCE_UNITS:
+        return True
+    return False
+
+
+def ingest_and_calculate_batch(
+    batch_id: int,
+    df: pd.DataFrame,
+    detected_category: str,
+    confidence_score: float,
+) -> dict:
+    """Run Column Mapping -> Unit Conversion -> Factor Lookup -> CO2e Calculation -> Review Routing."""
+    primary_cat = detected_category.split(",")[0].strip() if detected_category else "Unknown"
+    col_map_info = map_columns(df, primary_cat)
+    mapping = col_map_info["mapping"]
+    header_unit_hint = col_map_info["header_unit_hint"]
+
+    conn = get_connection()
+    calculated_count = 0
+    review_count = 0
+    total_co2e_kg = 0.0
+
+    try:
+        factor_master = _load_factor_master(conn)
+
+        with conn.cursor() as cur:
+            for _, row in df.iterrows():
+                row_dict = {str(k): ("" if pd.isna(v) else str(v)) for k, v in row.to_dict().items()}
+                if not any(v.strip() for v in row_dict.values()):
+                    continue
+
+                raw_type = row_dict.get(mapping["activity_type"], "") if mapping["activity_type"] else ""
+                raw_sub = row_dict.get(mapping["subtype_or_disposal"], "") if mapping["subtype_or_disposal"] else ""
+                raw_val = row_dict.get(mapping["activity_value"], "") if mapping["activity_value"] else ""
+                raw_unit = row_dict.get(mapping["unit"], "") if mapping["unit"] else ""
+                raw_date = row_dict.get(mapping["date_occurred"], "") if mapping["date_occurred"] else ""
+                raw_dept = row_dict.get(mapping["department"], "") if mapping["department"] else ""
+                raw_emp = row_dict.get(mapping["employee_or_entity"], "") if mapping["employee_or_entity"] else ""
+
+                row_cat = _infer_row_category(detected_category, raw_type, raw_sub)
+                scope_num = CATEGORY_TO_SCOPE.get(row_cat)
+
+                # Step A: Clean & Convert Units via UNIT_MASTER
+                std_val, std_unit, unit_err = clean_and_convert_unit(
+                    raw_val, raw_unit, header_unit_hint, row_cat
+                )
+
+                # Step B: Normalize Activity Type & Match Factor Master
+                norm_key, key_err = normalize_activity_key(
+                    row_cat, raw_type, raw_sub, std_val, std_unit, mapping.get("activity_type") or ""
+                )
+
+                factor_info = factor_master.get(norm_key) if norm_key else None
+                review_reason = None
+
+                if unit_err:
+                    review_reason = unit_err
+                elif key_err or not factor_info:
+                    review_reason = key_err or f"No factor in Factor Master for '{norm_key}'"
+                elif not _units_compatible(std_unit, factor_info["unit"]):
+                    review_reason = f"Unit mismatch: row is '{std_unit}' but '{norm_key}' requires '{factor_info['unit']}'"
+
+                status = "calculated" if review_reason is None else "needs_review"
+                act_type_to_save = norm_key or (raw_type.strip() or raw_sub.strip() or "unmapped_activity")
+                iso_date = clean_date(raw_date)
+
+                cur.execute(
+                    """
+                    INSERT INTO standardized_activities
+                        (batch_id, detected_category, confidence_score, status, activity_type,
+                         date_occurred, department, employee_or_entity, raw_payload,
+                         standard_value, standard_unit, review_reason)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s)
+                    RETURNING activity_id;
+                    """,
+                    (
+                        batch_id,
+                        factor_info["scope_category"] if factor_info else scope_num,
+                        float(confidence_score or 0.0),
+                        status,
+                        act_type_to_save,
+                        iso_date,
+                        raw_dept.strip() or None,
+                        raw_emp.strip() or None,
+                        json.dumps(row_dict),
+                        std_val,
+                        std_unit,
+                        review_reason,
+                    ),
+                )
+                activity_id = cur.fetchone()[0]
+
+                if status == "calculated" and factor_info is not None and std_val is not None:
+                    co2_kg = round(std_val * factor_info["co2e_factor"], 4)
+                    co2_tonnes = round(co2_kg / 1000.0, 6)
+                    cur.execute(
+                        """
+                        INSERT INTO calculated_emissions
+                            (activity_id, factor_id, total_co2e_kg, total_co2e_tonnes)
+                        VALUES (%s, %s, %s, %s);
+                        """,
+                        (activity_id, factor_info["factor_id"], co2_kg, co2_tonnes),
+                    )
+                    calculated_count += 1
+                    total_co2e_kg += co2_kg
+                else:
+                    review_count += 1
+
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "column_mapping": mapping,
+        "mapped_by": col_map_info["mapped_by"],
+        "header_unit_hint": header_unit_hint,
+        "calculated_rows": calculated_count,
+        "review_rows": review_count,
+        "total_co2e_kg": round(total_co2e_kg, 4),
+        "total_co2e_tonnes": round(total_co2e_kg / 1000.0, 6),
+    }
+
+
+def resolve_review_activity(activity_id: int, factor_id: int, standard_value: float) -> dict:
+    """Approve a row from the Review List by assigning a valid factor_id and standard_value."""
+    if standard_value < 0:
+        raise ValueError("Activity value must be zero or positive.")
+
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT scope_category, activity_type, unit, co2e_factor FROM emission_factors WHERE factor_id = %s;",
+                (factor_id,),
+            )
+            fac = cur.fetchone()
+            if not fac:
+                raise ValueError(f"Factor #{factor_id} not found.")
+            scope_cat, act_type, unit, co2_factor = int(fac[0]), str(fac[1]), str(fac[2]), float(fac[3])
+
+            co2_kg = round(float(standard_value) * co2_factor, 4)
+            co2_tonnes = round(co2_kg / 1000.0, 6)
+
+            cur.execute(
+                """
+                UPDATE standardized_activities
+                SET detected_category = %s,
+                    activity_type = %s,
+                    standard_value = %s,
+                    standard_unit = %s,
+                    status = 'calculated',
+                    review_reason = NULL
+                WHERE activity_id = %s;
+                """,
+                (scope_cat, act_type, standard_value, unit, activity_id),
+            )
+            cur.execute(
+                """
+                INSERT INTO calculated_emissions (activity_id, factor_id, total_co2e_kg, total_co2e_tonnes)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (activity_id) DO UPDATE
+                    SET factor_id = EXCLUDED.factor_id,
+                        total_co2e_kg = EXCLUDED.total_co2e_kg,
+                        total_co2e_tonnes = EXCLUDED.total_co2e_tonnes;
+                """,
+                (activity_id, factor_id, co2_kg, co2_tonnes),
+            )
+        conn.commit()
+        return {"activity_id": activity_id, "factor_id": factor_id, "total_co2e_kg": co2_kg}
+    finally:
+        conn.close()

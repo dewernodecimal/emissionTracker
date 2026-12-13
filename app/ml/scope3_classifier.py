@@ -1,0 +1,216 @@
+"""Custom Scope 3 file-to-table extractor and ML classifier.
+
+Implements:
+- read_tables(path): normalizes CSV, multi-sheet Excel, and Word tables into (title_text, DataFrame) pairs
+  by skipping report banner/title rows and locating the true header row.
+- classify_file(path): extracts header + sample row features and predicts Travel, Commute, Waste, or Unknown
+  with calibrated confidence and a threshold gate for Gemini/review fallback.
+"""
+import csv
+import re
+from pathlib import Path
+import joblib
+import numpy as np
+import pandas as pd
+from docx import Document
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.pipeline import FeatureUnion, Pipeline
+
+ML_DIR = Path(__file__).resolve().parent
+MODEL_BUNDLE_PATH = ML_DIR / "scope3_model.joblib"
+PREVIEW_ROW_LIMIT = 6
+PRECISION_GOAL = 0.98
+FLOOR_CONFIDENCE = 0.70
+
+
+def _is_header_cell(value) -> bool:
+    """Return True if a cell looks like a column label (contains letters and is not purely numeric)."""
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned or not re.search(r"[A-Za-z]", cleaned):
+        return False
+    try:
+        float(cleaned.replace(",", ""))
+        return False
+    except ValueError:
+        return True
+
+
+def _extract_header_and_rows(raw_grid: pd.DataFrame):
+    """Given a headerless DataFrame, skip banner/title rows above the real header row."""
+    grid = raw_grid.dropna(how="all").dropna(axis=1, how="all").reset_index(drop=True)
+    if grid.empty:
+        return "", pd.DataFrame()
+
+    candidate_window = grid.head(15)
+    max_width = candidate_window.notna().sum(axis=1).max()
+    header_idx = 0
+
+    for idx, row in candidate_window.iterrows():
+        non_blank = [c for c in row.tolist() if pd.notna(c) and str(c).strip() != ""]
+        if len(non_blank) >= max(2, 0.6 * max_width):
+            label_ratio = sum(_is_header_cell(c) for c in non_blank) / len(non_blank)
+            if label_ratio >= 0.7:
+                header_idx = idx
+                break
+
+    banner_cells = [str(c).strip() for c in grid.iloc[:header_idx].values.ravel() if pd.notna(c) and str(c).strip()]
+    banner_text = " ".join(banner_cells)
+
+    columns = ["" if pd.isna(c) else str(c).strip() for c in grid.iloc[header_idx].tolist()]
+    body = grid.iloc[header_idx + 1 :].copy().reset_index(drop=True)
+    body.columns = columns
+    return banner_text, body
+
+
+def _load_raw_csv(csv_path: Path) -> pd.DataFrame:
+    """Read uneven or UTF-8/Latin-1 CSV rows without assuming row 0 is the header."""
+    parsed_rows = []
+    for enc in ("utf-8-sig", "latin-1"):
+        try:
+            with open(csv_path, newline="", encoding=enc) as handle:
+                parsed_rows = list(csv.reader(handle))
+            break
+        except UnicodeDecodeError:
+            continue
+
+    parsed_rows = [r for r in parsed_rows if any(cell.strip() for cell in r)]
+    if not parsed_rows:
+        return pd.DataFrame()
+
+    col_count = max(len(r) for r in parsed_rows)
+    padded = [r + [None] * (col_count - len(r)) for r in parsed_rows]
+    return pd.DataFrame(padded).replace("", np.nan)
+
+
+def read_tables(path) -> list[tuple[str, pd.DataFrame]]:
+    """Convert any CSV, Excel (.xlsx/.xls), or Word (.docx) file into clean (title_text, table) pairs."""
+    file_path = Path(path)
+    suffix = file_path.suffix.lower()
+    raw_grids = []
+
+    if suffix == ".csv":
+        raw_grids.append(_load_raw_csv(file_path))
+    elif suffix in (".xlsx", ".xls"):
+        sheets = pd.read_excel(file_path, sheet_name=None, header=None)
+        raw_grids.extend(sheets.values())
+    elif suffix == ".docx":
+        doc = Document(str(file_path))
+        for tbl in doc.tables:
+            grid = pd.DataFrame([[cell.text.strip() or None for cell in row.cells] for row in tbl.rows])
+            raw_grids.append(grid)
+    else:
+        raise ValueError(f"Unsupported file extension: {suffix}")
+
+    cleaned = [_extract_header_and_rows(g) for g in raw_grids if g is not None and not g.empty]
+    return [(banner, df) for banner, df in cleaned if len(df.columns) >= 2]
+
+
+def summarize_table_for_ml(path) -> str:
+    """Build a normalized text fingerprint from skipped title rows, headers (weighted 2x), and sample rows."""
+    try:
+        tables = read_tables(path)
+    except Exception:
+        return ""
+    if not tables:
+        return ""
+
+    banner, main_df = max(tables, key=lambda pair: len(pair[1]) + len(pair[1].columns))
+    header_str = " ".join(str(col) for col in main_df.columns)
+    sample_vals = " ".join(
+        str(val) for val in main_df.head(PREVIEW_ROW_LIMIT).values.ravel() if pd.notna(val)
+    )
+    combined = f"{banner} {header_str} {header_str} {sample_vals}".lower()
+    combined = re.sub(r"[_\-/().,:;]+", " ", combined)
+    combined = re.sub(r"\d+", "0", combined)
+    return re.sub(r"\s+", " ", combined).strip()
+
+
+def create_classifier_pipeline() -> Pipeline:
+    """Hybrid Word + Character-Subword TF-IDF pipeline with tuned Logistic Regression."""
+    features = FeatureUnion([
+        ("char_ngrams", TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), sublinear_tf=True)),
+        ("word_ngrams", TfidfVectorizer(analyzer="word", ngram_range=(1, 2), sublinear_tf=True)),
+    ])
+    return Pipeline([
+        ("features", features),
+        ("logreg", LogisticRegression(C=18.0, max_iter=2000, class_weight="balanced")),
+    ])
+
+
+def _select_confidence_threshold(confidences: np.ndarray, is_correct: np.ndarray) -> float:
+    for thresh in np.arange(FLOOR_CONFIDENCE, 0.96, 0.05):
+        mask = confidences >= thresh
+        if mask.sum() > 0 and is_correct[mask].mean() >= PRECISION_GOAL:
+            return round(float(thresh), 2)
+    return 0.70
+
+
+def train_from_pack(pack_dir: Path):
+    """Train our custom Scope 3 pipeline on a labelled pack directory (train_labels.csv)."""
+    pack_dir = Path(pack_dir)
+    manifest = pd.read_csv(pack_dir / "train_labels.csv")
+    texts, labels = [], []
+    for rel_path, label in zip(manifest["path"], manifest["label"]):
+        feat_text = summarize_table_for_ml(pack_dir / rel_path)
+        if feat_text:
+            texts.append(feat_text)
+            labels.append(str(label))
+
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    oof_probs = cross_val_predict(create_classifier_pipeline(), texts, labels, cv=cv, method="predict_proba")
+    classes = sorted(set(labels))
+    preds = np.array(classes)[oof_probs.argmax(axis=1)]
+    correct = preds == np.array(labels)
+    threshold = _select_confidence_threshold(oof_probs.max(axis=1), correct)
+
+    fitted = create_classifier_pipeline().fit(texts, labels)
+    bundle = {
+        "model": fitted,
+        "threshold": threshold,
+        "cv_accuracy": round(float(correct.mean()), 4),
+        "sample_count": len(texts),
+    }
+    joblib.dump(bundle, MODEL_BUNDLE_PATH)
+    return bundle
+
+
+_cached_bundle = None
+
+
+def _get_bundle():
+    global _cached_bundle
+    if _cached_bundle is None:
+        if not MODEL_BUNDLE_PATH.exists():
+            raise RuntimeError(f"Trained model bundle missing at {MODEL_BUNDLE_PATH}")
+        _cached_bundle = joblib.load(MODEL_BUNDLE_PATH)
+    return _cached_bundle
+
+
+def classify_file(path) -> dict:
+    """Classify a file on disk and return category, confidence, and decision source."""
+    feature_text = summarize_table_for_ml(path)
+    if not feature_text:
+        return {
+            "category": "Unknown",
+            "confidence": 0.0,
+            "decided_by": "gemini_or_review",
+            "note": "no structured table found",
+        }
+
+    bundle = _get_bundle()
+    model = bundle["model"]
+    probs = model.predict_proba([feature_text])[0]
+    best_idx = int(probs.argmax())
+    category = str(model.classes_[best_idx])
+    confidence = round(float(probs[best_idx]), 3)
+    decided_by = "trained_model" if confidence >= bundle["threshold"] else "gemini_or_review"
+    return {
+        "category": category,
+        "confidence": confidence,
+        "decided_by": decided_by,
+        "note": "",
+    }
