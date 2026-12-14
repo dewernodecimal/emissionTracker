@@ -19,10 +19,15 @@ app/
 │   ├── scope3_classifier.py       # Custom file-to-table parser & hybrid TF-IDF classifier
 │   └── scope3_model.joblib        # Trained 4-class Scope 3 model bundle
 ├── routes/
-│   ├── deps.py                    # JWT Bearer authentication & role guards
-│   ├── auth.py                    # POST /signup, POST /login
-│   ├── ingestion.py               # POST /upload, GET /batches, GET /emissions, GET /review
-│   └── factors.py                 # Admin GET/PUT /factors & audit logs
+│   ├── deps.py                    # JWT Bearer authentication & Admin role guards
+│   ├── auth.py                    # /auth/signup, /auth/login, /auth/me
+│   ├── uploads.py                 # /uploads/preview-tables, /uploads/classify-only, /uploads/ingest
+│   ├── batches.py                 # /batches, /batches/{id}, /batches/{id}/activities, DELETE
+│   ├── emissions.py               # /emissions, /emissions/summary, /emissions/{id}
+│   ├── review.py                  # /review, /review/summary, /review/{id}, /resolve, DELETE
+│   ├── dashboard.py               # /dashboard/kpis, /dashboard/by-category, /dashboard/recent-uploads
+│   ├── factors.py                 # Admin /factors, /factors/logs, /factors/{id}, PUT
+│   └── system.py                  # / and /health
 └── services/
     ├── auth_service.py            # PBKDF2 password hashing, JWT tokens, session store
     ├── table_service.py           # Multi-sheet / multi-table extraction & classification

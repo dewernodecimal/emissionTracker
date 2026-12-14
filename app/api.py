@@ -1,7 +1,16 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from app.init_db import init_database
-from app.routes import auth, factors, ingestion
+from app.routes import (
+    auth,
+    batches,
+    dashboard,
+    emissions,
+    factors,
+    review,
+    system,
+    uploads,
+)
 
 
 @asynccontextmanager
@@ -11,20 +20,24 @@ async def lifespan(app: FastAPI):
 
 
 tags_metadata = [
-    {"name": "Authentication", "description": "Sign up or log in to obtain a 30-minute JWT Bearer access_token."},
-    {"name": "Ingestion", "description": "Upload CSV/Excel/Word files, classify Scope 3 categories, calculate CO2e, and resolve review items."},
-    {"name": "Reference Data (Admin)", "description": "View and manage EPA/DEFRA Scope 3 emission factors and change logs (Admin role required)."},
-    {"name": "System", "description": "Health check endpoint."},
+    {"name": "1. Authentication", "description": "Register accounts, authenticate, and inspect active JWT sessions (`/auth/*`)."},
+    {"name": "2. File Upload & Pipeline", "description": "Step-by-step dry-run table extraction, Scope 3 classification preview, and full CO2e ingestion (`/uploads/*`)."},
+    {"name": "3. Upload Batches", "description": "Inspect, filter, drill into, or delete uploaded file batches (`/batches/*`)."},
+    {"name": "4. Calculated Emissions", "description": "Query, filter, summarize, and audit calculated Scope 3 emission rows (`/emissions/*`)."},
+    {"name": "5. Review List (Exceptions)", "description": "Inspect, summarize, resolve, or dismiss unmatched/incomplete rows (`/review/*`)."},
+    {"name": "6. Dashboard & Analytics", "description": "ESG KPI cards, Scope 3 category breakdown, and recent upload feeds (`/dashboard/*`)."},
+    {"name": "7. Emission Factors (Admin)", "description": "Manage EPA/DEFRA Scope 3 conversion factors and governance audit logs (`/factors/*`)."},
+    {"name": "8. System & Health", "description": "Service metadata and live PostgreSQL + ML model health checks."},
 ]
 
 app = FastAPI(
     title="FrugalScientific Scope 3 Carbon Emission Tracker API",
     description=(
-        "REST API for ingesting multi-format operational files (CSV, Excel, Word), classifying Scope 3 "
+        "Modular REST API for ingesting operational datasets (CSV, Excel, Word), classifying Scope 3 "
         "Categories 5/6/7 with a trained TF-IDF + LogisticRegression classifier (with Gemini fallback), "
-        "converting units, and calculating CO2e against EPA/DEFRA emission factors.\n\n"
+        "standardizing units, and calculating CO2e against official EPA & UK DEFRA emission factors.\n\n"
         "**Quick Start in Swagger:**\n"
-        "1. Call **POST /login** to get an `access_token`.\n"
+        "1. Expand **1. Authentication -> POST /auth/login** to obtain an `access_token`.\n"
         "2. Click **Authorize** (top right) and paste your `access_token`."
     ),
     version="1.0.0",
@@ -33,11 +46,10 @@ app = FastAPI(
 )
 
 app.include_router(auth.router)
-app.include_router(ingestion.router)
+app.include_router(uploads.router)
+app.include_router(batches.router)
+app.include_router(emissions.router)
+app.include_router(review.router)
+app.include_router(dashboard.router)
 app.include_router(factors.router)
-
-
-@app.get("/", tags=["System"], summary="Health Check")
-def health_check():
-    """Confirm that the API server is online."""
-    return {"status": "ok", "message": "Carbon Tracker API is running"}
+app.include_router(system.router)
