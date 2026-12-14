@@ -147,7 +147,7 @@ def authenticate_admin(email: str, password: str):
 
 
 def ensure_default_admin():
-    """Ensure the default admin account (xyz@gmail.com / 123456) exists in PostgreSQL."""
+    """Ensure the default admin account (xyz@gmail.com / 123456) exists without overwriting future password changes."""
     pw_hash = _hash_password("123456")
     conn = get_connection()
     try:
@@ -156,12 +156,77 @@ def ensure_default_admin():
                 """
                 INSERT INTO users (full_name, email, password_hash, department, role)
                 VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (email) DO UPDATE
-                    SET password_hash = EXCLUDED.password_hash,
-                        role = 'admin';
+                ON CONFLICT (email) DO NOTHING;
                 """,
                 ("Admin", "xyz@gmail.com", pw_hash, "Administration", "admin"),
             )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _ensure_sessions_table(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            session_id TEXT PRIMARY KEY,
+            jwt_token TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+
+
+def create_session(user: dict) -> str:
+    """Create a 30-min signed JWT stored server-side and return an opaque session handle for URL persistence."""
+    token = create_access_token(user)
+    session_id = secrets.token_urlsafe(24)
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            _ensure_sessions_table(cur)
+            cur.execute("DELETE FROM user_sessions WHERE created_at < NOW() - INTERVAL '2 hours';")
+            cur.execute(
+                "INSERT INTO user_sessions (session_id, jwt_token) VALUES (%s, %s);",
+                (session_id, token),
+            )
+        conn.commit()
+        return session_id
+    finally:
+        conn.close()
+
+
+def verify_session(session_id: str):
+    """Resolve an opaque session handle to its server-side JWT and enforce 30-minute JWT expiry."""
+    if not session_id:
+        return None
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            _ensure_sessions_table(cur)
+            cur.execute("SELECT jwt_token FROM user_sessions WHERE session_id = %s;", (session_id,))
+            row = cur.fetchone()
+            if not row:
+                conn.commit()
+                return None
+            user = verify_access_token(row[0])
+            if user is None:
+                cur.execute("DELETE FROM user_sessions WHERE session_id = %s;", (session_id,))
+            conn.commit()
+            return user
+    finally:
+        conn.close()
+
+
+def revoke_session(session_id: str):
+    """Invalidate an opaque session handle on Sign Out."""
+    if not session_id:
+        return
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            _ensure_sessions_table(cur)
+            cur.execute("DELETE FROM user_sessions WHERE session_id = %s;", (session_id,))
         conn.commit()
     finally:
         conn.close()

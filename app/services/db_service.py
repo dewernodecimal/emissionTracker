@@ -12,9 +12,14 @@ def log_upload_batch(
     detected_category: str = None,
     confidence_score: float = None,
     decided_by: str = None,
+    total_records_override: int = None,
+    all_columns: list = None,
 ):
     """Insert a new uploaded file record (with category & confidence) in PostgreSQL upload_batches."""
     file_hash = hashlib.sha256(file_bytes).hexdigest()
+    total_rows = int(total_records_override) if total_records_override is not None else int(df.shape[0])
+    cols_to_save = all_columns if all_columns is not None else df.columns.tolist()
+
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -28,10 +33,10 @@ def log_upload_batch(
                 """,
                 (
                     filename,
-                    int(df.shape[0]),
+                    total_rows,
                     len(file_bytes),
                     file_hash,
-                    json.dumps(df.columns.tolist()),
+                    json.dumps(cols_to_save),
                     ingested_by,
                     detected_category,
                     float(confidence_score) if confidence_score is not None else None,
@@ -45,20 +50,33 @@ def log_upload_batch(
         conn.close()
 
 
-def fetch_upload_batches() -> pd.DataFrame:
-    """Fetch all rows from upload_batches."""
+def fetch_upload_batches(user_email: str = None, is_admin: bool = True) -> pd.DataFrame:
+    """Fetch upload_batches (all rows for Admin, or scoped to ingested_by_user for Employees)."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT batch_id, filename, upload_timestamp, total_records,
-                       file_size_bytes, file_hash_sha256, raw_columns, ingested_by_user,
-                       detected_category, confidence_score, decided_by
-                FROM upload_batches
-                ORDER BY upload_timestamp DESC;
-                """
-            )
+            if not is_admin and user_email:
+                cur.execute(
+                    """
+                    SELECT batch_id, filename, upload_timestamp, total_records,
+                           file_size_bytes, file_hash_sha256, raw_columns, ingested_by_user,
+                           detected_category, confidence_score, decided_by
+                    FROM upload_batches
+                    WHERE ingested_by_user = %s
+                    ORDER BY upload_timestamp DESC;
+                    """,
+                    (user_email,),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT batch_id, filename, upload_timestamp, total_records,
+                           file_size_bytes, file_hash_sha256, raw_columns, ingested_by_user,
+                           detected_category, confidence_score, decided_by
+                    FROM upload_batches
+                    ORDER BY upload_timestamp DESC;
+                    """
+                )
             rows = cur.fetchall()
             cols = [desc[0] for desc in cur.description]
         return pd.DataFrame(rows, columns=cols)
@@ -88,26 +106,45 @@ def fetch_emission_factors() -> pd.DataFrame:
         conn.close()
 
 
-def fetch_activities_and_emissions() -> pd.DataFrame:
-    """Fetch calculated standardized_activities joined with calculated_emissions and emission_factors."""
+def fetch_activities_and_emissions(user_email: str = None, is_admin: bool = True) -> pd.DataFrame:
+    """Fetch calculated standardized_activities joined with calculated_emissions (scoped per user if Employee)."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT sa.activity_id, sa.batch_id, sa.detected_category,
-                       sa.activity_type, sa.standard_value, sa.standard_unit,
-                       sa.date_occurred, sa.department, sa.employee_or_entity,
-                       sa.confidence_score, sa.status, sa.raw_payload,
-                       ce.factor_id, ef.co2e_factor, ef.unit AS factor_unit,
-                       ce.total_co2e_kg, ce.total_co2e_tonnes, ce.calculated_at
-                FROM standardized_activities sa
-                JOIN calculated_emissions ce ON sa.activity_id = ce.activity_id
-                JOIN emission_factors ef ON ce.factor_id = ef.factor_id
-                WHERE sa.status = 'calculated'
-                ORDER BY sa.activity_id DESC;
-                """
-            )
+            if not is_admin and user_email:
+                cur.execute(
+                    """
+                    SELECT sa.activity_id, sa.batch_id, sa.detected_category,
+                           sa.activity_type, sa.standard_value, sa.standard_unit,
+                           sa.date_occurred, sa.department, sa.employee_or_entity,
+                           sa.confidence_score, sa.status, sa.raw_payload,
+                           ce.factor_id, ef.co2e_factor, ef.unit AS factor_unit,
+                           ce.total_co2e_kg, ce.total_co2e_tonnes, ce.calculated_at
+                    FROM standardized_activities sa
+                    JOIN upload_batches ub ON sa.batch_id = ub.batch_id
+                    JOIN calculated_emissions ce ON sa.activity_id = ce.activity_id
+                    JOIN emission_factors ef ON ce.factor_id = ef.factor_id
+                    WHERE sa.status = 'calculated' AND ub.ingested_by_user = %s
+                    ORDER BY sa.activity_id DESC;
+                    """,
+                    (user_email,),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT sa.activity_id, sa.batch_id, sa.detected_category,
+                           sa.activity_type, sa.standard_value, sa.standard_unit,
+                           sa.date_occurred, sa.department, sa.employee_or_entity,
+                           sa.confidence_score, sa.status, sa.raw_payload,
+                           ce.factor_id, ef.co2e_factor, ef.unit AS factor_unit,
+                           ce.total_co2e_kg, ce.total_co2e_tonnes, ce.calculated_at
+                    FROM standardized_activities sa
+                    JOIN calculated_emissions ce ON sa.activity_id = ce.activity_id
+                    JOIN emission_factors ef ON ce.factor_id = ef.factor_id
+                    WHERE sa.status = 'calculated'
+                    ORDER BY sa.activity_id DESC;
+                    """
+                )
             rows = cur.fetchall()
             cols = [desc[0] for desc in cur.description]
         return pd.DataFrame(rows, columns=cols)
@@ -115,23 +152,38 @@ def fetch_activities_and_emissions() -> pd.DataFrame:
         conn.close()
 
 
-def fetch_review_items() -> pd.DataFrame:
-    """Fetch all rows routed to the Review List (no factor matched or invalid/missing value)."""
+def fetch_review_items(user_email: str = None, is_admin: bool = True) -> pd.DataFrame:
+    """Fetch rows routed to the Review List (all rows for Admin, or scoped per user for Employees)."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT sa.activity_id, sa.batch_id, ub.filename, sa.detected_category,
-                       sa.activity_type, sa.standard_value, sa.standard_unit,
-                       sa.review_reason, sa.date_occurred, sa.department,
-                       sa.employee_or_entity, sa.raw_payload
-                FROM standardized_activities sa
-                JOIN upload_batches ub ON sa.batch_id = ub.batch_id
-                WHERE sa.status = 'needs_review'
-                ORDER BY sa.activity_id DESC;
-                """
-            )
+            if not is_admin and user_email:
+                cur.execute(
+                    """
+                    SELECT sa.activity_id, sa.batch_id, ub.filename, sa.detected_category,
+                           sa.activity_type, sa.standard_value, sa.standard_unit,
+                           sa.review_reason, sa.date_occurred, sa.department,
+                           sa.employee_or_entity, sa.raw_payload
+                    FROM standardized_activities sa
+                    JOIN upload_batches ub ON sa.batch_id = ub.batch_id
+                    WHERE sa.status = 'needs_review' AND ub.ingested_by_user = %s
+                    ORDER BY sa.activity_id DESC;
+                    """,
+                    (user_email,),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT sa.activity_id, sa.batch_id, ub.filename, sa.detected_category,
+                           sa.activity_type, sa.standard_value, sa.standard_unit,
+                           sa.review_reason, sa.date_occurred, sa.department,
+                           sa.employee_or_entity, sa.raw_payload
+                    FROM standardized_activities sa
+                    JOIN upload_batches ub ON sa.batch_id = ub.batch_id
+                    WHERE sa.status = 'needs_review'
+                    ORDER BY sa.activity_id DESC;
+                    """
+                )
             rows = cur.fetchall()
             cols = [desc[0] for desc in cur.description]
         return pd.DataFrame(rows, columns=cols)

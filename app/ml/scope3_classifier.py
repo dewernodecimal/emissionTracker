@@ -109,8 +109,22 @@ def read_tables(path) -> list[tuple[str, pd.DataFrame]]:
     return [(banner, df) for banner, df in cleaned if len(df.columns) >= 2]
 
 
+def format_table_fingerprint(banner: str, df: pd.DataFrame) -> str:
+    """Build a normalized text fingerprint from a single (title_text, DataFrame) pair."""
+    if df is None or len(df.columns) < 2:
+        return ""
+    header_str = " ".join(str(col) for col in df.columns)
+    sample_vals = " ".join(
+        str(val) for val in df.head(PREVIEW_ROW_LIMIT).values.ravel() if pd.notna(val) and str(val).strip() != ""
+    )
+    combined = f"{banner} {header_str} {header_str} {sample_vals}".lower()
+    combined = re.sub(r"[_\-/().,:;]+", " ", combined)
+    combined = re.sub(r"\d+", "0", combined)
+    return re.sub(r"\s+", " ", combined).strip()
+
+
 def summarize_table_for_ml(path) -> str:
-    """Build a normalized text fingerprint from skipped title rows, headers (weighted 2x), and sample rows."""
+    """Build a normalized text fingerprint from the primary table of a file."""
     try:
         tables = read_tables(path)
     except Exception:
@@ -119,14 +133,7 @@ def summarize_table_for_ml(path) -> str:
         return ""
 
     banner, main_df = max(tables, key=lambda pair: len(pair[1]) + len(pair[1].columns))
-    header_str = " ".join(str(col) for col in main_df.columns)
-    sample_vals = " ".join(
-        str(val) for val in main_df.head(PREVIEW_ROW_LIMIT).values.ravel() if pd.notna(val)
-    )
-    combined = f"{banner} {header_str} {header_str} {sample_vals}".lower()
-    combined = re.sub(r"[_\-/().,:;]+", " ", combined)
-    combined = re.sub(r"\d+", "0", combined)
-    return re.sub(r"\s+", " ", combined).strip()
+    return format_table_fingerprint(banner, main_df)
 
 
 def create_classifier_pipeline() -> Pipeline:
@@ -190,9 +197,9 @@ def _get_bundle():
     return _cached_bundle
 
 
-def classify_file(path) -> dict:
-    """Classify a file on disk and return category, confidence, and decision source."""
-    feature_text = summarize_table_for_ml(path)
+def classify_table(banner: str, df: pd.DataFrame) -> dict:
+    """Classify an individual extracted sheet/table DataFrame."""
+    feature_text = format_table_fingerprint(banner, df)
     if not feature_text:
         return {
             "category": "Unknown",
@@ -214,3 +221,20 @@ def classify_file(path) -> dict:
         "decided_by": decided_by,
         "note": "",
     }
+
+
+def classify_file(path) -> dict:
+    """Classify a file on disk and return category, confidence, and decision source."""
+    try:
+        tables = read_tables(path)
+    except Exception:
+        tables = []
+    if not tables:
+        return {
+            "category": "Unknown",
+            "confidence": 0.0,
+            "decided_by": "gemini_or_review",
+            "note": "no structured table found",
+        }
+    banner, main_df = max(tables, key=lambda pair: len(pair[1]) + len(pair[1].columns))
+    return classify_table(banner, main_df)

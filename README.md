@@ -1,26 +1,36 @@
-# AI-Powered Scope 3 Carbon Emission Tracker
+# Scope 3 Carbon Emission Tracker
 
-Tracks Scope 3 emissions across:
+Enterprise ESG platform for ingesting multi-format operational files (CSV, Excel, Word), classifying Scope 3 emissions with a custom trained ML pipeline + Gemini 2.5 Flash fallback, standardizing units, calculating CO₂e against official EPA & UK DEFRA factors, and routing unmatched records to an interactive Review List.
+
+## Scope Coverage
 - **Category 5:** Waste Generated in Operations
-- **Category 6:** Business Travel
-- **Category 7:** Employee Commuting
+- **Category 6:** Business Travel (flights, rail, rental cars, hotel stays)
+- **Category 7:** Employee Commuting (round-trip × working days normalization)
 
 ## Project Structure
-```
-internshipProject/
-├── app/
-│   ├── main.py                        # Streamlit entry point
-│   ├── config.py                      # Environment variables & settings
-│   ├── database.py                    # PostgreSQL connection setup
-│   ├── models/                        # Database table definitions
-│   ├── schemas/                       # Data validation schemas
-│   └── services/
-│       └── classifier_service.py      # Gemini AI dataset classifier
-├── tests/                             # Automated tests
-├── .env                               # Local secrets (not committed)
-├── .gitignore
-├── pyproject.toml
-└── README.md
+```text
+app/
+├── main.py                        # Streamlit ESG Platform UI
+├── api.py                         # FastAPI application & OpenAPI/Swagger setup
+├── config.py                      # Environment variables & constants
+├── database.py                    # PostgreSQL connection management
+├── init_db.py                     # Idempotent PostgreSQL schema & factor bootstrapper
+├── ml/
+│   ├── scope3_classifier.py       # Custom file-to-table parser & hybrid TF-IDF classifier
+│   └── scope3_model.joblib        # Trained 4-class Scope 3 model bundle
+├── routes/
+│   ├── deps.py                    # JWT Bearer authentication & role guards
+│   ├── auth.py                    # POST /signup, POST /login
+│   ├── ingestion.py               # POST /upload, GET /batches, GET /emissions, GET /review
+│   └── factors.py                 # Admin GET/PUT /factors & audit logs
+└── services/
+    ├── auth_service.py            # PBKDF2 password hashing, JWT tokens, session store
+    ├── table_service.py           # Multi-sheet / multi-table extraction & classification
+    ├── classifier_service.py      # Gemini 2.5 Flash fallback & narrative Word extractor
+    ├── column_mapper.py           # Fuzzy header matching, wide-table unpivoting & Gemini fallback
+    ├── unit_converter.py          # Deterministic UNIT_MASTER conversions & date normalization
+    ├── calculation_service.py     # Factor lookup, CO₂e math, hotel/commute multipliers & Review List
+    └── db_service.py              # Role-isolated PostgreSQL queries & factor audit logging
 ```
 
 ## Setup & Run
@@ -28,8 +38,22 @@ internshipProject/
    ```powershell
    pip install -e .
    ```
-2. Add your `GEMINI_API_KEY` and `DATABASE_URL` to `.env`.
-3. Run the app from the project root:
+2. Configure `.env` in the project root:
+   ```env
+   DATABASE_URL=postgresql://postgres:your_password@localhost:5432/carbon_tracker
+   GEMINI_API_KEY=your_gemini_api_key
+   JWT_SECRET=your_random_jwt_secret
+   ```
+3. Initialize PostgreSQL tables and seed EPA/DEFRA factors (also runs automatically on startup):
+   ```powershell
+   python -m app.init_db
+   ```
+4. Launch the Streamlit UI:
    ```powershell
    streamlit run app/main.py
    ```
+5. Launch the FastAPI Swagger server:
+   ```powershell
+   uvicorn app.api:app --reload
+   ```
+   Open `http://127.0.0.1:8000/docs` to test JWT-authenticated REST endpoints.

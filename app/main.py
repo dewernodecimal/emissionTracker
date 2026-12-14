@@ -6,14 +6,15 @@ import streamlit as st
 import pandas as pd
 import altair as alt
 from app.config import MAX_FILE_SIZE_MB, MAX_FILE_SIZE_BYTES
+from app.init_db import init_database
 from app.services.table_service import process_uploaded_bytes
 from app.services.auth_service import (
     register_user,
     authenticate_user,
-    authenticate_admin,
     ensure_default_admin,
-    create_access_token,
-    verify_access_token,
+    create_session,
+    verify_session,
+    revoke_session,
 )
 from app.services.db_service import (
     log_upload_batch,
@@ -25,9 +26,11 @@ from app.services.db_service import (
     fetch_factor_change_logs,
 )
 from app.services.calculation_service import (
-    ingest_and_calculate_batch,
+    ingest_and_calculate_tables,
     resolve_review_activity,
 )
+
+init_database()
 
 st.set_page_config(
     page_title="Scope 3 ESG Carbon Platform",
@@ -312,9 +315,10 @@ def render_header(eyebrow: str, title: str, subtitle: str):
 
 
 def _complete_login(user_dict: dict):
-    """Store user in session_state and persist a 30-min JWT in query params."""
+    """Store user in session_state and persist an opaque session handle (backed by 30-min JWT) in query params."""
     st.session_state["user"] = user_dict
-    st.query_params["token"] = create_access_token(user_dict)
+    st.query_params.clear()
+    st.query_params["sid"] = create_session(user_dict)
     st.rerun()
 
 
@@ -424,14 +428,24 @@ def show_factor_details(row):
 
 @st.dialog("Activity & Emission Details")
 def show_activity_details(row):
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Activity", f"#{row['activity_id']}")
-    c2.metric("Factor Recorded", f"#{row['factor_id']} ({float(row['co2e_factor']):.4f})")
-    c3.metric("Calculated CO₂e", f"{float(row['total_co2e_kg'] or 0):,.2f} kg")
     std_v = float(row["standard_value"] or 0)
     std_u = row.get("standard_unit") or ""
     fac_v = float(row["co2e_factor"] or 0)
-    st.markdown(f"**Calculation:** `{std_v:,.2f} {std_u} × {fac_v:.4f} kg/{row.get('factor_unit', std_u)} = {float(row['total_co2e_kg'] or 0):,.4f} kg CO₂e`")
+    co2_v = float(row["total_co2e_kg"] or 0)
+    c1, c2, c3 = st.columns(3)
+    for col, lbl, val in [
+        (c1, "Activity", f"#{row['activity_id']}"),
+        (c2, "Factor Recorded", f"#{row['factor_id']} ({fac_v:.4f})"),
+        (c3, "Calculated CO₂e", f"{co2_v:,.2f} kg"),
+    ]:
+        col.markdown(
+            f"<div style='background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:10px 12px;'>"
+            f"<div style='font-size:11px;color:#64748B;font-weight:500;'>{lbl}</div>"
+            f"<div style='font-size:18px;font-weight:700;color:#15294E;margin-top:2px;'>{val}</div></div>",
+            unsafe_allow_html=True,
+        )
+    st.write("")
+    st.markdown(f"**Calculation:** `{std_v:,.2f} {std_u} × {fac_v:.4f} kg/{row.get('factor_unit', std_u)} = {co2_v:,.4f} kg CO₂e`")
     st.markdown(f"**Batch:** #{row['batch_id']}  ·  **Category:** Scope 3 Category {row['detected_category']}")
     st.markdown(f"**Activity Type:** {str(row['activity_type']).replace('_', ' ').title()}  ·  **Date:** {row['date_occurred'] or '—'}")
     st.markdown(f"**Department:** {row['department'] or '—'}  ·  **Entity:** {row['employee_or_entity'] or '—'}")
@@ -441,6 +455,8 @@ def show_activity_details(row):
 
 @st.dialog("Resolve Review List Item")
 def show_review_details(row):
+    cur_user = st.session_state.get("user") or {}
+    cur_is_admin = cur_user.get("role") == "admin"
     st.markdown(f"**Activity #{row['activity_id']}** from `{row['filename']}` (Batch #{row['batch_id']})")
     st.warning(f"Reason routed to review: {row['review_reason']}")
     st.markdown("**Original Row Data:**")
@@ -459,16 +475,22 @@ def show_review_details(row):
             default_val = float(row["standard_value"]) if pd.notna(row["standard_value"]) and row["standard_value"] is not None and float(row["standard_value"]) >= 0 else 0.0
             std_val = st.number_input("Standardized Value (in factor's unit)", min_value=0.0, value=default_val, format="%.4f")
             if st.form_submit_button("Approve & Calculate CO₂e", type="primary", use_container_width=True):
-                resolve_review_activity(int(row["activity_id"]), fac_opts[chosen_label], std_val)
+                resolve_review_activity(
+                    int(row["activity_id"]),
+                    fac_opts[chosen_label],
+                    std_val,
+                    user_email=cur_user.get("email"),
+                    is_admin=cur_is_admin,
+                )
                 st.success("Row calculated and moved to Activities & Emissions!")
                 st.rerun()
 
 
 # ── Dashboard View ──
-def show_dashboard():
-    df_batches = fetch_upload_batches()
+def show_dashboard(user_email: str, is_admin: bool):
+    df_batches = fetch_upload_batches(user_email=user_email, is_admin=is_admin)
     df_fac = fetch_emission_factors()
-    df_act = fetch_activities_and_emissions()
+    df_act = fetch_activities_and_emissions(user_email=user_email, is_admin=is_admin)
 
     total_co2e_kg = float(df_act["total_co2e_kg"].fillna(0).sum()) if not df_act.empty else 0.0
     total_batches = len(df_batches)
@@ -601,8 +623,11 @@ def show_dashboard():
 
 
 # ── Session Restoration & Routing ──
-if "user" not in st.session_state and "token" in st.query_params:
-    restored = verify_access_token(st.query_params["token"])
+if "token" in st.query_params:
+    st.query_params.clear()
+
+if "user" not in st.session_state and "sid" in st.query_params:
+    restored = verify_session(st.query_params["sid"])
     if restored:
         st.session_state["user"] = restored
     else:
@@ -663,13 +688,17 @@ with st.sidebar:
     page = st.radio("NAVIGATION", nav_options)
     st.write("")
     if st.button("Sign Out", use_container_width=True):
-        del st.session_state["user"]
+        if "sid" in st.query_params:
+            revoke_session(st.query_params["sid"])
+        st.session_state.pop("user", None)
+        st.session_state.pop("session_upload_cards", None)
+        st.session_state.pop("processed_upload_keys", None)
         st.query_params.clear()
         st.rerun()
 
 
 if page == "Dashboard":
-    show_dashboard()
+    show_dashboard(user_email=user["email"], is_admin=is_admin)
 
 elif page == "Upload & Classify":
     render_header(
@@ -685,9 +714,10 @@ elif page == "Upload & Classify":
             accept_multiple_files=True,
         )
 
-    if uploaded_files:
-        processed_cache = st.session_state.setdefault("processed_uploads", {})
+    session_cards = st.session_state.setdefault("session_upload_cards", [])
+    seen_keys = st.session_state.setdefault("processed_upload_keys", set())
 
+    if uploaded_files:
         for file in uploaded_files:
             if file.size == 0:
                 st.warning(f"'{file.name}' is empty (0 bytes). Skipping.")
@@ -698,9 +728,8 @@ elif page == "Upload & Classify":
                 continue
 
             upload_key = getattr(file, "file_id", f"{file.name}_{file.size}")
-            file_bytes = file.getvalue()
-
-            if upload_key not in processed_cache:
+            if upload_key not in seen_keys:
+                file_bytes = file.getvalue()
                 with st.spinner(f"Processing '{file.name}' (table extraction, classification, column mapping & CO₂e calculation)..."):
                     try:
                         parsed = process_uploaded_bytes(file.name, file_bytes)
@@ -712,7 +741,14 @@ elif page == "Upload & Classify":
                     calc_summary = None
                     if parsed["has_table"]:
                         df_tmp = parsed["primary_df"]
+                        all_tbls = parsed["tables"]
                         clf_tmp = parsed["classification"]
+                        total_rows_all = sum(int(t["calc_df"].shape[0]) for t in all_tbls)
+                        combined_cols = []
+                        for t_item in all_tbls:
+                            for col_name in t_item["calc_df"].columns.tolist():
+                                if col_name not in combined_cols:
+                                    combined_cols.append(col_name)
                         try:
                             batch_id = log_upload_batch(
                                 file.name,
@@ -722,30 +758,45 @@ elif page == "Upload & Classify":
                                 detected_category=clf_tmp["categories"],
                                 confidence_score=clf_tmp["confidence"],
                                 decided_by=clf_tmp["decided_by"],
+                                total_records_override=total_rows_all,
+                                all_columns=combined_cols,
                             )
                             if clf_tmp["categories"] != "Unknown":
-                                calc_summary = ingest_and_calculate_batch(
+                                calc_summary = ingest_and_calculate_tables(
                                     batch_id=batch_id,
-                                    df=df_tmp,
-                                    detected_category=clf_tmp["categories"],
-                                    confidence_score=clf_tmp["confidence"],
+                                    tables=all_tbls,
                                 )
                         except Exception as db_err:
                             st.warning(f"Database logging error: {db_err}")
 
-                    processed_cache[upload_key] = {
-                        "parsed": parsed,
-                        "batch_id": batch_id,
-                        "calc_summary": calc_summary,
-                    }
+                    seen_keys.add(upload_key)
+                    session_cards.insert(
+                        0,
+                        {
+                            "upload_key": upload_key,
+                            "filename": file.name,
+                            "size_bytes": file.size,
+                            "parsed": parsed,
+                            "batch_id": batch_id,
+                            "calc_summary": calc_summary,
+                        },
+                    )
 
-            cached = processed_cache[upload_key]
-            parsed = cached["parsed"]
-            batch_id = cached["batch_id"]
-            calc_summary = cached["calc_summary"]
+    if session_cards:
+        top_bar_l, top_bar_r = st.columns([5, 1])
+        with top_bar_r:
+            if st.button("Clear Results", use_container_width=True):
+                st.session_state["session_upload_cards"] = []
+                st.rerun()
+
+        for card in session_cards:
+            upload_key = card["upload_key"]
+            parsed = card["parsed"]
+            batch_id = card["batch_id"]
+            calc_summary = card["calc_summary"]
 
             with st.container(border=True):
-                st.markdown(f"#### {file.name}")
+                st.markdown(f"#### {card['filename']}")
 
                 if not parsed["has_table"]:
                     st.warning(parsed["message"])
@@ -755,6 +806,7 @@ elif page == "Upload & Classify":
                 all_tables = parsed["tables"]
                 clf = parsed["classification"]
 
+                total_rows_card = sum(int(t["calc_df"].shape[0]) for t in all_tables)
                 batch_pill = f"<span class='meta-pill'>Batch #{batch_id}</span>" if batch_id else ""
                 tables_pill = (
                     f"<span class='meta-pill'>{len(all_tables)} tables extracted</span>"
@@ -765,8 +817,8 @@ elif page == "Upload & Classify":
                     f"""
                     <div style="margin: 6px 0 10px 0;">
                         {batch_pill}
-                        <span class="meta-pill">{file.size / 1024:.1f} KB</span>
-                        <span class="meta-pill">{df.shape[0]} rows</span>
+                        <span class="meta-pill">{card['size_bytes'] / 1024:.1f} KB</span>
+                        <span class="meta-pill">{total_rows_card} rows</span>
                         <span class="meta-pill">{df.shape[1]} columns</span>
                         {tables_pill}
                     </div>
@@ -775,7 +827,7 @@ elif page == "Upload & Classify":
                 )
 
                 if parsed["primary_title"]:
-                    st.caption(f"Skipped title rows above header: *{parsed['primary_title']}*")
+                    st.caption(f"Note: *{parsed['primary_title']}*")
 
                 if st.toggle("Preview Extracted Table", value=True, key=f"preview_{upload_key}"):
                     if len(all_tables) == 1:
@@ -832,11 +884,22 @@ elif page == "Upload & Classify":
                     m3.metric("Routed to Review List", calc_summary["review_rows"])
 
                     if st.toggle("Show Column Mapping", value=False, key=f"colmap_{upload_key}"):
-                        mapped_pairs = [
-                            {"Standard Schema Field": k.replace("_", " ").title(), "Matched File Column": v or "—"}
-                            for k, v in calc_summary["column_mapping"].items()
-                        ]
-                        st.dataframe(pd.DataFrame(mapped_pairs), use_container_width=True, hide_index=True)
+                        t_sums = calc_summary.get("table_summaries") or []
+                        if len(t_sums) > 1:
+                            map_tabs = st.tabs([f"Table {ts['table_index']} ({ts['category']})" for ts in t_sums])
+                            for m_tab, ts in zip(map_tabs, t_sums):
+                                with m_tab:
+                                    mapped_pairs = [
+                                        {"Standard Schema Field": k.replace("_", " ").title(), "Matched File Column": v or "—"}
+                                        for k, v in ts["column_mapping"].items()
+                                    ]
+                                    st.dataframe(pd.DataFrame(mapped_pairs), use_container_width=True, hide_index=True)
+                        else:
+                            mapped_pairs = [
+                                {"Standard Schema Field": k.replace("_", " ").title(), "Matched File Column": v or "—"}
+                                for k, v in calc_summary["column_mapping"].items()
+                            ]
+                            st.dataframe(pd.DataFrame(mapped_pairs), use_container_width=True, hide_index=True)
 
 elif page == "Upload Batches":
     render_header(
@@ -844,7 +907,7 @@ elif page == "Upload Batches":
         "Upload Batches",
         "Select any row to inspect its SHA-256 fingerprint, size, category, confidence, and detected column schema.",
     )
-    df_batches = fetch_upload_batches()
+    df_batches = fetch_upload_batches(user_email=user["email"], is_admin=is_admin)
     with st.container(border=True):
         if df_batches.empty:
             st.info("No upload batches logged yet.")
@@ -876,7 +939,7 @@ elif page == "Activities & Emissions":
         "Standardized Activities & Calculated Emissions",
         "Every calculated row records its exact emission factor ID, converted standard value, and CO₂e output.",
     )
-    df_act = fetch_activities_and_emissions()
+    df_act = fetch_activities_and_emissions(user_email=user["email"], is_admin=is_admin)
     with st.container(border=True):
         if df_act.empty:
             st.info("No calculated emissions recorded yet. Upload an activity file in Upload & Classify.")
@@ -910,7 +973,7 @@ elif page == "Review List":
         "Review List (Unmatched or Incomplete Rows)",
         "Rows where no emission factor matched or the numeric value/unit needed manual verification. Click any row to assign a factor.",
     )
-    df_rev = fetch_review_items()
+    df_rev = fetch_review_items(user_email=user["email"], is_admin=is_admin)
     with st.container(border=True):
         if df_rev.empty:
             st.success("Review List is clear — all ingested activity rows matched an emission factor.")

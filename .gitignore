@@ -1,5 +1,10 @@
 .env
+.venv/
+venv/
 test_data/
 __pycache__/
 *.pyc
 *.db
+*.xlsx
+*.xls
+*.docx

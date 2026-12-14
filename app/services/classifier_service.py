@@ -1,141 +1,62 @@
-import os
-import time
+"""Gemini 2.5 Flash Fallback Classifier & Unstructured Word Extractor.
+
+Only invoked when:
+1. The trained local ML classifier (app/ml/scope3_classifier.py) has confidence < 70%, OR
+2. An uploaded Word (.docx) document has narrative paragraphs without structured tables.
+"""
 import json
-import joblib
+import time
+import pandas as pd
 from google import genai
 from app.config import GEMINI_API_KEY
-from app.ml.train_classifier import train_and_save, normalize_text
 
-CONFIDENCE_THRESHOLD = 0.85
-MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "ml", "scope3_classifier.joblib")
-
-_ml_model = None
 _gemini_client = None
 
 
-def _get_ml_model():
-    """Load the trained scikit-learn classifier (trains it if missing)."""
-    global _ml_model
-    if _ml_model is None:
-        if os.path.exists(MODEL_PATH):
-            _ml_model = joblib.load(MODEL_PATH)
-        else:
-            _ml_model = train_and_save(MODEL_PATH)
-    return _ml_model
-
-
-def _classify_with_ml(df):
-    """Run the trained ML classifier (>=85% confidence gate). Returns (categories, confidence, reason)."""
-    # Guard against datasets where all data cells are empty/NaN
-    non_empty_df = df.dropna(how="all")
-    if non_empty_df.empty:
-        return "Unknown", 0.0, "Dataset contains only null/empty rows."
-
-    model = _get_ml_model()
-    classes = [str(c) for c in model.classes_]
-    valid_esg = {"Travel", "Commute", "Waste"}
-
-    col_text = normalize_text(" ".join(str(c) for c in df.columns.tolist()))
-    sample = non_empty_df.head(40).fillna("")
-
-    # 1. Whole-table prediction (headers + first 15 non-empty rows)
-    table_body = " ".join(
-        " ".join(str(v) for v in row.values if str(v).strip())
-        for _, row in sample.head(15).iterrows()
-    )
-    combined_str = normalize_text(f"{col_text} {col_text} {table_body}")
-    table_probs = model.predict_proba([combined_str])[0]
-    top_idx = table_probs.argmax()
-    top_prob = float(table_probs[top_idx])
-    top_cat = classes[top_idx]
-
-    # 2. Row-by-row inspection (without diluting rows with mixed headers) to catch multi-category files
-    row_cat_max = {}
-    for _, row in sample.iterrows():
-        vals = [str(v) for v in row.values if str(v).strip()]
-        if not vals:
-            continue
-        row_only_str = normalize_text(" ".join(vals))
-        probs = model.predict_proba([row_only_str])[0]
-        r_idx = probs.argmax()
-        r_prob = float(probs[r_idx])
-        r_cat = classes[r_idx]
-        if r_cat in valid_esg and r_prob >= CONFIDENCE_THRESHOLD:
-            row_cat_max[r_cat] = max(row_cat_max.get(r_cat, 0.0), r_prob)
-
-    # Order detected categories consistently
-    ordered_cats = [c for c in ["Travel", "Commute", "Waste"] if c in row_cat_max]
-
-    # Single-category dataset where headers + rows together pass >= 85%
-    if top_cat in valid_esg and top_prob >= CONFIDENCE_THRESHOLD:
-        if len(ordered_cats) <= 1:
-            return (
-                top_cat,
-                top_prob,
-                f"Trained ML classifier matched '{top_cat}' with {top_prob:.1%} confidence (threshold {CONFIDENCE_THRESHOLD:.0%}).",
-            )
-
-    # Multi-category (or strong row-level) match where each detected category passed >= 85%
-    if ordered_cats:
-        avg_conf = sum(row_cat_max[c] for c in ordered_cats) / len(ordered_cats)
-        if avg_conf >= CONFIDENCE_THRESHOLD:
-            cats_str = ", ".join(ordered_cats)
-            return (
-                cats_str,
-                avg_conf,
-                f"Trained ML classifier matched '{cats_str}' with {avg_conf:.1%} confidence (threshold {CONFIDENCE_THRESHOLD:.0%}).",
-            )
-
-    # Out-of-scope dataset confidently rejected by the ML model's 'Unknown' class
-    if top_cat == "Unknown" and top_prob >= CONFIDENCE_THRESHOLD and not ordered_cats:
-        return "Unknown_Confident", top_prob, (
-            f"Trained ML classifier identified non-ESG / out-of-scope data with {top_prob:.1%} confidence."
-        )
-
-    return "Fallback", top_prob, f"ML confidence ({top_prob:.1%}) below {CONFIDENCE_THRESHOLD:.0%} threshold; falling back to Gemini."
-
-
-def _classify_with_gemini(df):
-    """Fallback to Gemini 2.5 Flash when the trained ML model's confidence is below 85%."""
+def _get_gemini_client():
     global _gemini_client
     if _gemini_client is None:
         _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+    return _gemini_client
 
+
+def classify_with_gemini_fallback(df: pd.DataFrame) -> dict:
+    """Fallback to Gemini 2.5 Flash when the trained ML model's confidence is below 70%."""
+    client = _get_gemini_client()
     row_limit = 20 if list(df.columns) == ["document_text"] else 5
     sample = df.head(row_limit)
     sample_text = sample.to_string(index=False)
-    column_names = ", ".join(df.columns.tolist())
+    column_names = ", ".join(str(c) for c in df.columns.tolist())
 
     prompt = f"""
 You are a carbon emission data classifier.
 
-A company has uploaded a data file. Your job is to look at the column names
-and a few sample rows, then decide which categories this data belongs to.
+A company has uploaded a data file. Look at the column names and sample rows,
+then decide which Scope 3 categories this data belongs to:
+- "Travel"  → Category 6 Business Travel: flights, hotels, trains, rental cars
+- "Commute" → Category 7 Employee Commuting: daily work travel by car, bus, metro, two-wheeler, bike, WFH
+- "Waste"   → Category 5 Waste Generated in Operations: landfill, recycling, composting, incineration
 
-The possible categories are:
-- "Travel"  → data about business trips: flights, hotels, trains, rental cars
-- "Commute" → data about employees travelling to/from work: cars, buses, metro, bikes
-- "Waste"   → data about waste disposal: landfill, recycling, composting, incineration
-
-Here are the column names from the file:
+Column names:
 {column_names}
 
-Here are the first few rows of data:
+First few rows:
 {sample_text}
 
 Rules:
-- If the file contains only ONE type of data, set "categories" to that one word. Example: "Travel"
-- If the file contains a MIX of multiple types, set "categories" to all that apply, comma-separated. Example: "Travel, Commute"
-- If you cannot tell at all, set "categories" to "Unknown"
-- In "reason", write ONE short sentence explaining what columns or values led to your decision.
+- If the file contains ONE category, set "categories" to that word (e.g. "Travel").
+- If the file mixes multiple categories, set "categories" comma-separated (e.g. "Travel, Commute").
+- If it is not Scope 3 Cat 5/6/7 activity data, set "categories" to "Unknown".
+- Set "confidence" between 0.0 and 1.0.
+- In "reason", write ONE concise sentence citing the columns or values that drove your decision.
 
-Reply ONLY with valid JSON in this exact format, no markdown, no extra text:
-{{"categories": "Travel", "reason": "Columns like flight_number and destination indicate business travel data."}}
+Reply ONLY with valid JSON (no markdown fences):
+{{"categories": "Travel", "confidence": 0.92, "reason": "Columns like flight_number and destination indicate business travel data."}}
 """
 
     for attempt in range(3):
         try:
-            response = _gemini_client.models.generate_content(
+            response = client.models.generate_content(
                 model="gemini-2.5-flash",
                 contents=prompt,
             )
@@ -155,41 +76,109 @@ Reply ONLY with valid JSON in this exact format, no markdown, no extra text:
 
     try:
         parsed = json.loads(raw)
-        categories_raw = parsed.get("categories", "Unknown")
-        reason = parsed.get("reason", "No reason provided.")
-    except json.JSONDecodeError:
+        categories_raw = str(parsed.get("categories", "Unknown"))
+        reason = str(parsed.get("reason", "No reason provided."))
+        conf_val = float(parsed.get("confidence", 0.90))
+    except (json.JSONDecodeError, ValueError, TypeError):
         categories_raw = "Unknown"
         reason = "Could not parse AI response."
+        conf_val = 0.0
 
     valid = {"Travel", "Commute", "Waste", "Unknown"}
     parts = [p.strip().capitalize() for p in categories_raw.split(",")]
     matched = [p for p in parts if p in valid]
 
     if not matched:
-        return {"categories": "Unknown", "reason": reason}
+        return {"categories": "Unknown", "confidence": round(conf_val, 3), "reason": reason}
 
     return {
         "categories": ", ".join(matched),
+        "confidence": round(conf_val, 3),
         "reason": reason,
     }
 
 
-def classify_with_gemini_fallback(df):
-    """Public wrapper for Gemini 2.5 Flash fallback when ML confidence is below threshold."""
-    return _classify_with_gemini(df)
+def extract_structured_table_from_text(paragraphs: list[str]) -> dict:
+    """Use Gemini 2.5 Flash to turn narrative Word paragraphs into structured Scope 3 activity rows."""
+    client = _get_gemini_client()
+    doc_text = "\n".join(paragraphs[:40])
 
+    prompt = f"""
+You are an ESG Scope 3 carbon accounting data extractor.
 
-def classify_dataset(df):
-    """Classify using the trained ML model (>=85% confidence); fall back to Gemini if uncertain."""
-    if df.dropna(how="all").empty:
-        return {"categories": "Unknown", "reason": "Dataset contains no non-empty activity rows to classify."}
+Read the following unstructured Word document text. Extract every concrete Scope 3 emission activity
+(Category 5 Waste, Category 6 Business Travel, Category 7 Employee Commuting) into structured rows.
 
-    cats, conf, ml_reason = _classify_with_ml(df)
-    if cats in {"Travel", "Commute", "Waste"} or "," in cats:
-        return {"categories": cats, "reason": ml_reason, "confidence": round(conf, 4)}
+Document text:
+{doc_text}
 
-    if cats == "Unknown_Confident":
-        return {"categories": "Unknown", "reason": ml_reason, "confidence": round(conf, 4)}
+Extraction rules:
+1. Create ONE row per distinct activity (e.g., if an employee took a flight AND stayed 2 nights at a hotel, output 2 rows: one for the flight in km, one for hotel_stay in room-night).
+2. If a sentence gives an aggregated commute group (e.g., "14 employees commuted daily by Metro (~18 km one way) for 22 days"), compute total distance: 14 * (18 * 2 round-trip) * 22 = 11088, unit "km" (if days are mentioned in the commute paragraph, multiply employees * daily km * working days).
+3. Use standardized activity_type keywords where applicable:
+   - Travel: "flight", "train", "rental_car", "hotel_stay"
+   - Commute: "metro", "bus", "car_petrol", "car_diesel", "car_ev", "two_wheeler", "bike"
+   - Waste: "wet food waste", "mixed office trash", "paper cardboard", etc., and put the disposal method ("compost", "landfill", "recycled", "incineration") in "Disposal Method".
+4. If the document is only a policy/memo with NO quantifiable activity quantities, return "rows": [] and "categories": "Unknown".
 
-    # Confidence < 85% — fall back to Gemini
-    return _classify_with_gemini(df)
+Reply ONLY with valid JSON in this exact structure (no markdown fences):
+{{
+  "categories": "Travel, Commute, Waste",
+  "confidence": 0.94,
+  "reason": "One short sentence explaining the detected Scope 3 activities.",
+  "rows": [
+    {{
+      "Employee / Entity": "Rohan Mehta",
+      "Department": "Mumbai Office",
+      "Activity Type": "flight",
+      "Disposal Method": "",
+      "Quantity": 1150,
+      "Unit": "km",
+      "Date": "2026-11-12"
+    }}
+  ]
+}}
+"""
+
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt,
+            )
+            break
+        except Exception as e:
+            if attempt < 2:
+                time.sleep(3)
+            else:
+                raise e
+
+    raw = response.text.strip()
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+        raw = raw.strip()
+
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"categories": "Unknown", "confidence": 0.0, "reason": "Could not parse narrative text.", "rows": []}
+
+    categories_raw = str(parsed.get("categories", "Unknown"))
+    valid = {"Travel", "Commute", "Waste", "Unknown"}
+    parts = [p.strip().capitalize() for p in categories_raw.split(",")]
+    matched = [p for p in parts if p in valid]
+    cats_clean = ", ".join(matched) if matched else "Unknown"
+
+    try:
+        conf_val = round(float(parsed.get("confidence", 0.92)), 3)
+    except (ValueError, TypeError):
+        conf_val = 0.92
+
+    return {
+        "categories": cats_clean,
+        "confidence": conf_val,
+        "reason": str(parsed.get("reason", "Extracted structured activities from narrative document.")),
+        "rows": parsed.get("rows") or [],
+    }
