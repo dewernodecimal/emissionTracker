@@ -395,30 +395,40 @@ def show_auth_page():
 
 
 # ── Detail Drawers (Popups) ──
-@st.dialog("Upload Batch Details")
+def _dialog_stat_card(col, label: str, value: str):
+    col.markdown(
+        f"<div style='background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:12px 14px;height:100%;'>"
+        f"<div style='font-size:11.5px;color:#64748B;font-weight:500;'>{label}</div>"
+        f"<div style='font-size:19px;font-weight:700;color:#15294E;margin-top:3px;word-break:break-word;'>{value}</div></div>",
+        unsafe_allow_html=True,
+    )
+
+
+@st.dialog("Upload Batch Details", width="large")
 def show_batch_details(row):
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Batch", f"#{row['batch_id']}")
-    c2.metric("Category", row.get("detected_category") or "—")
     conf_val = row.get("confidence_score")
-    c3.metric("Confidence", f"{float(conf_val):.0%}" if pd.notna(conf_val) and conf_val is not None else "—")
+    conf_txt = f"{float(conf_val):.0%}" if pd.notna(conf_val) and conf_val is not None else "—"
+    c1, c2, c3 = st.columns([0.8, 1.5, 0.9])
+    _dialog_stat_card(c1, "Batch", f"#{row['batch_id']}")
+    _dialog_stat_card(c2, "Category", str(row.get("detected_category") or "—"))
+    _dialog_stat_card(c3, "Confidence", conf_txt)
+    st.write("")
     ts_str = pd.to_datetime(row["upload_timestamp"]).strftime("%d %b %Y · %I:%M %p") if row.get("upload_timestamp") else "—"
     st.markdown(f"**File Name:** {row['filename']}")
     st.markdown(f"**Total Records:** {int(row['total_records']):,} rows")
     st.markdown(f"**File Size:** {row['file_size_bytes'] / 1024:.1f} KB ({row['file_size_bytes']:,} bytes)")
-    if row.get("decided_by"):
-        st.markdown(f"**Classified By:** {str(row['decided_by']).replace('_', ' ').title()}")
     st.markdown(f"**Uploaded On:** {ts_str}")
     st.markdown(f"**SHA-256 Fingerprint:** `{row['file_hash_sha256']}`")
     st.markdown("**Detected Columns:**")
     st.json(row["raw_columns"])
 
 
-@st.dialog("Emission Factor Details")
+@st.dialog("Emission Factor Details", width="large")
 def show_factor_details(row):
     c1, c2 = st.columns(2)
-    c1.metric("Scope Category", f"Category {row['scope_category']}")
-    c2.metric("CO₂e Factor", f"{float(row['co2e_factor']):.4f} kg / {row['unit']}")
+    _dialog_stat_card(c1, "Scope Category", f"Category {row['scope_category']}")
+    _dialog_stat_card(c2, "CO₂e Factor", f"{float(row['co2e_factor']):.4f} kg / {row['unit']}")
+    st.write("")
     st.markdown(f"**Category:** {row['category_name']}")
     st.markdown(f"**Activity Type:** {str(row['activity_type']).replace('_', ' ').title()}")
     st.markdown(f"**Source Repository:** {row['source_name']} ({row['version_year']})")
@@ -426,24 +436,16 @@ def show_factor_details(row):
         st.markdown(f"**Official Reference:** {row['url']}")
 
 
-@st.dialog("Activity & Emission Details")
+@st.dialog("Activity & Emission Details", width="large")
 def show_activity_details(row):
     std_v = float(row["standard_value"] or 0)
     std_u = row.get("standard_unit") or ""
     fac_v = float(row["co2e_factor"] or 0)
     co2_v = float(row["total_co2e_kg"] or 0)
-    c1, c2, c3 = st.columns(3)
-    for col, lbl, val in [
-        (c1, "Activity", f"#{row['activity_id']}"),
-        (c2, "Factor Recorded", f"#{row['factor_id']} ({fac_v:.4f})"),
-        (c3, "Calculated CO₂e", f"{co2_v:,.2f} kg"),
-    ]:
-        col.markdown(
-            f"<div style='background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:10px 12px;'>"
-            f"<div style='font-size:11px;color:#64748B;font-weight:500;'>{lbl}</div>"
-            f"<div style='font-size:18px;font-weight:700;color:#15294E;margin-top:2px;'>{val}</div></div>",
-            unsafe_allow_html=True,
-        )
+    c1, c2, c3 = st.columns([0.8, 1.2, 1.1])
+    _dialog_stat_card(c1, "Activity", f"#{row['activity_id']}")
+    _dialog_stat_card(c2, "Factor Recorded", f"#{row['factor_id']} ({fac_v:.4f})")
+    _dialog_stat_card(c3, "Calculated CO₂e", f"{co2_v:,.2f} kg")
     st.write("")
     st.markdown(f"**Calculation:** `{std_v:,.2f} {std_u} × {fac_v:.4f} kg/{row.get('factor_unit', std_u)} = {co2_v:,.4f} kg CO₂e`")
     st.markdown(f"**Batch:** #{row['batch_id']}  ·  **Category:** Scope 3 Category {row['detected_category']}")
@@ -453,7 +455,7 @@ def show_activity_details(row):
     st.json(row["raw_payload"] or {})
 
 
-@st.dialog("Resolve Review List Item")
+@st.dialog("Resolve Review List Item", width="large")
 def show_review_details(row):
     cur_user = st.session_state.get("user") or {}
     cur_is_admin = cur_user.get("role") == "admin"
@@ -673,6 +675,7 @@ with st.sidebar:
             "Factor Change Logs",
             "Review List",
             "Dashboard",
+            "Upload & Classify",
             "Upload Batches",
             "Activities & Emissions",
         ]

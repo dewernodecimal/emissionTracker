@@ -36,9 +36,9 @@ app/
 ## Setup & Run
 1. Install dependencies:
    ```powershell
-   pip install -e .
+   pip install -r requirements.txt
    ```
-2. Configure `.env` in the project root:
+2. Copy `.env.example` to `.env` and fill in your credentials:
    ```env
    DATABASE_URL=postgresql://postgres:your_password@localhost:5432/carbon_tracker
    GEMINI_API_KEY=your_gemini_api_key

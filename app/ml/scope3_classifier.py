@@ -238,3 +238,69 @@ def classify_file(path) -> dict:
         }
     banner, main_df = max(tables, key=lambda pair: len(pair[1]) + len(pair[1].columns))
     return classify_table(banner, main_df)
+
+
+def evaluate_on_pack(pack_dir: Path) -> dict:
+    """Evaluate the saved Scope 3 model on unseen test_labels.csv in a pack directory."""
+    pack_dir = Path(pack_dir)
+    manifest = pd.read_csv(pack_dir / "test_labels.csv")
+    bundle = _get_bundle()
+    total = len(manifest)
+    correct_all = 0
+    above_thresh = 0
+    correct_above = 0
+
+    for rel_path, truth in zip(manifest["path"], manifest["label"]):
+        res = classify_file(pack_dir / rel_path)
+        is_hit = res["category"] == str(truth)
+        if is_hit:
+            correct_all += 1
+        if res["decided_by"] == "trained_model":
+            above_thresh += 1
+            if is_hit:
+                correct_above += 1
+
+    overall_acc = round(correct_all / total, 4) if total else 0.0
+    precision_above = round(correct_above / above_thresh, 4) if above_thresh else 0.0
+    coverage = round(above_thresh / total, 4) if total else 0.0
+    return {
+        "test_files": total,
+        "threshold": bundle["threshold"],
+        "overall_accuracy": overall_acc,
+        "handled_by_model": above_thresh,
+        "coverage": coverage,
+        "precision_above_threshold": precision_above,
+        "routed_to_fallback": total - above_thresh,
+    }
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+
+    if len(sys.argv) < 2:
+        print("Usage:")
+        print("  python -m app.ml.scope3_classifier train <pack_dir>")
+        print("  python -m app.ml.scope3_classifier test  <pack_dir>")
+        print("  python -m app.ml.scope3_classifier <path_to_file>")
+        sys.exit(1)
+
+    cmd = sys.argv[1]
+    if cmd == "train":
+        if len(sys.argv) < 3:
+            print("Please provide the training pack directory: python -m app.ml.scope3_classifier train <pack_dir>")
+            sys.exit(1)
+        stats = train_from_pack(Path(sys.argv[2]))
+        print(
+            f"Trained on {stats['sample_count']} files | "
+            f"5-fold CV accuracy: {stats['cv_accuracy']:.1%} | "
+            f"Confidence threshold: {stats['threshold']:.0%}"
+        )
+    elif cmd == "test":
+        if len(sys.argv) < 3:
+            print("Please provide the evaluation pack directory: python -m app.ml.scope3_classifier test <pack_dir>")
+            sys.exit(1)
+        report = evaluate_on_pack(Path(sys.argv[2]))
+        print(json.dumps(report, indent=2))
+    else:
+        print(json.dumps(classify_file(Path(cmd)), indent=2))

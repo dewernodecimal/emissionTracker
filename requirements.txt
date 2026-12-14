@@ -1,0 +1,15 @@
+streamlit
+pandas
+openpyxl
+google-genai
+python-dotenv
+numpy
+psycopg2-binary
+python-docx
+fastapi
+uvicorn
+python-multipart
+PyJWT
+scikit-learn
+joblib
+httpx

@@ -18,15 +18,26 @@ CATEGORY_TO_SCOPE = {"Waste": 5, "Travel": 6, "Commute": 7}
 DISTANCE_UNITS = {"km", "passenger-km"}
 
 
-def _infer_row_category(default_cat: str, raw_type: str, raw_sub: str) -> str:
+def _infer_row_category(default_cat: str, raw_type: str, raw_sub: str, row_dict: dict = None) -> str:
     """Allow mixed-category sheets to route individual rows accurately."""
+    if row_dict:
+        for k, v in row_dict.items():
+            if k.strip().lower() in {"category", "scope category", "scope 3 category"}:
+                c_low = str(v).strip().lower()
+                if "waste" in c_low or "cat 5" in c_low or "category 5" in c_low:
+                    return "Waste"
+                if "travel" in c_low or "cat 6" in c_low or "category 6" in c_low:
+                    return "Travel"
+                if "commut" in c_low or "cat 7" in c_low or "category 7" in c_low:
+                    return "Commute"
+
     txt = f"{raw_type} {raw_sub}".lower()
     if any(w in txt for w in ("landfill", "compost", "recycl", "inciner", "garbage", "trash", "waste", "msw", "tsdf", "co-processing")):
         return "Waste"
-    if any(w in txt for w in ("flight", "indigo", "air india", "vistara", "hotel", "pnr", "room night")):
-        return "Travel"
-    if any(w in txt for w in ("commute", "wfh", "work from home", "metro", "carpool", "two wheeler", "2-wheeler")):
+    if any(w in txt for w in ("commute", "shuttle", "wfh", "work from home", "metro", "carpool", "two wheeler", "2-wheeler", "auto-rickshaw", "auto rickshaw")):
         return "Commute"
+    if any(w in txt for w in ("flight", "vimaan", "hawai", "indigo", "air india", "vistara", "spicejet", "akasa", "hotel", "lodging", "pnr", "room night", "train", "rail", "rental car")):
+        return "Travel"
     if default_cat in CATEGORY_TO_SCOPE:
         return default_cat
     for part in [p.strip() for p in str(default_cat).split(",")]:
@@ -73,7 +84,8 @@ def normalize_activity_key(
 
         is_flight = (
             any(k in combined for k in (
-                "flight", "air", "indigo", "vistara", "spicejet", "akasa",
+                "flight", "air", "vimaan", "hawai", "aeroplane", "airplane",
+                "indigo", "vistara", "spicejet", "akasa",
                 "emirates", "lufthansa", "qatar", "british airways", "united", "delta",
             ))
             or bool(re.search(r"\b[a-z0-9]{2}\s*-\s*\d{2,4}\b", t_low))
@@ -262,7 +274,7 @@ def _process_single_dataframe(
         raw_dept = (row_dict.get(mapping["department"], "") if mapping["department"] else "").strip() or None
         raw_emp = (row_dict.get(mapping["employee_or_entity"], "") if mapping["employee_or_entity"] else "").strip() or None
 
-        row_cat = _infer_row_category(detected_category, raw_type, raw_sub)
+        row_cat = _infer_row_category(detected_category, raw_type, raw_sub, row_dict)
         scope_num = CATEGORY_TO_SCOPE.get(row_cat)
         iso_date = clean_date(raw_date)
 
