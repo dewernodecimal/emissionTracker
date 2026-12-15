@@ -46,6 +46,22 @@ def _infer_row_category(default_cat: str, raw_type: str, raw_sub: str, row_dict:
     return "Unknown"
 
 
+def _resolve_hotel_key(row_dict: dict | None) -> str:
+    """Resolve country-specific UK DEFRA 2024 hotel_stay factor when location is present, else global mean."""
+    if not row_dict:
+        return "hotel_stay"
+    blob = " ".join(str(v).lower() for v in row_dict.values() if v)
+    if any(w in blob for w in ("india", "mumbai", "pune", "delhi", "chennai", "bengaluru", "bangalore", "hyderabad", "kolkata", "bom", "del", "maa", "blr")):
+        return "hotel_stay_india"
+    if any(w in blob for w in ("singapore", " sin ")):
+        return "hotel_stay_singapore"
+    if any(w in blob for w in ("london", "lhr", "united kingdom", "manchester", "edinburgh")) or re.search(r"\buk\b", blob):
+        return "hotel_stay_uk"
+    if any(w in blob for w in ("united states", "new york", "chicago", "san francisco", "jfk", "lax")) or re.search(r"\busa?\b", blob):
+        return "hotel_stay_us"
+    return "hotel_stay"
+
+
 def normalize_activity_key(
     category: str,
     raw_type: str,
@@ -53,6 +69,7 @@ def normalize_activity_key(
     std_val: float | None,
     std_unit: str | None,
     mapped_type_col: str = "",
+    row_dict: dict | None = None,
 ) -> tuple[str | None, str | None]:
     """Deterministically resolve raw row strings to an emission_factors.activity_type join key."""
     t_low = str(raw_type or "").strip().lower()
@@ -65,53 +82,110 @@ def normalize_activity_key(
 
     # ── Category 5: Waste Generated in Operations ──
     if category == "Waste":
-        if any(k in combined for k in ("compost", "vermicompost", "anaerobic", "biogas", "windrow", "biobin")):
+        if any(k in combined for k in ("anaerobic", "biogas", "digester", "digestion")):
+            return "anaerobic_digestion_food", None
+        if any(k in combined for k in ("compost", "vermicompost", "windrow", "biobin")):
+            if any(y in combined for y in ("yard", "garden", "grass", "leaves", "leaf", "branch", "trimming")):
+                return "compost_yard", None
+            if "mixed" in combined and "food" not in combined:
+                return "compost_mixed_organics", None
             return "compost_food", None
-        if any(k in combined for k in ("inciner", "autoclave", "energy recovery", "burn", "co-processing", "co processing")):
+        if any(k in combined for k in ("inciner", "autoclave", "energy recovery", "burn", "combust", "co-processing", "co processing")):
+            if any(p in combined for p in ("plastic", "hdpe", "ldpe", "pet", "pvc", "poly")):
+                return "incineration_plastics", None
             return "incineration", None
         if any(k in combined for k in ("recycl", "shred", "pulp", "mrf", "reprocess")):
-            if any(p in combined for p in ("paper", "cardboard", "carton", "corrugated")):
+            if any(c in combined for c in ("cardboard", "carton", "corrugated")):
+                return "recycling_cardboard", None
+            if any(p in combined for p in ("paper", "newspaper", "magazine", "office paper")):
                 return "recycling_paper", None
+            if any(p in combined for p in ("plastic", "hdpe", "pet", "pp", "packaging plastic")):
+                return "recycling_plastics", None
+            if any(m in combined for m in ("metal", "aluminum", "aluminium", "steel", "copper", "can", "scrap")):
+                return "recycling_metals", None
+            if "glass" in combined:
+                return "recycling_glass", None
+            if any(e in combined for e in ("e-waste", "ewaste", "electronic", "device", "monitor", "cpu", "computer", "laptop", "weee")):
+                return "recycling_ewaste", None
             return "recycling_mixed", None
         if any(k in combined for k in ("landfill", "tsdf", "dump", "municipal landfill", "black bag", "disposed")):
+            if "no recovery" in combined or "without lfg" in combined:
+                return "warm_landfill_msw_no_recovery", None
+            if "flaring" in combined or "flare" in combined:
+                return "warm_landfill_msw_flaring", None
+            if "lfg" in combined and "energy" in combined:
+                return "warm_landfill_msw_energy_recovery", None
+            if any(p in combined for p in ("paper", "cardboard", "carton", "corrugated")):
+                return "landfill_paper", None
+            if any(f in combined for f in ("food", "kitchen", "canteen", "organic")):
+                return "landfill_food", None
+            if any(y in combined for y in ("yard", "garden", "grass", "leaves", "branch")):
+                return "landfill_yard", None
+            if any(w in combined for w in ("wood", "lumber", "timber")):
+                return "warm_landfill_wood", None
+            if any(p in combined for p in ("plastic", "hdpe", "ldpe", "pet", "pp", "pvc")):
+                return "landfill_plastics", None
+            if any(e in combined for e in ("e-waste", "ewaste", "electronic", "device", "monitor", "cpu", "weee")):
+                return "landfill_ewaste", None
+            if any(c in combined for c in ("concrete", "brick", "drywall", "asphalt", "construction", "inert")):
+                return "landfill_construction", None
             return "landfill_mixed", None
         return None, f"No matching waste disposal factor for '{combined or 'unspecified'}'"
 
     # ── Category 6: Business Travel ──
     if category == "Travel":
         if std_unit == "room-night" or any(k in combined for k in ("hotel", "lodging", "accommodation", "room night")):
-            return "hotel_stay", None
+            return _resolve_hotel_key(row_dict), None
 
-        is_flight = (
+        is_ground_mode = t_low in {"taxi", "cab", "uber", "ola", "car", "rental car", "train", "rail", "bus", "coach"}
+        is_flight = not is_ground_mode and (
             any(k in combined for k in (
-                "flight", "air", "vimaan", "hawai", "aeroplane", "airplane",
+                "flight", "air travel", "airline", "air india", "vimaan", "hawai", "aeroplane", "airplane",
                 "indigo", "vistara", "spicejet", "akasa",
                 "emirates", "lufthansa", "qatar", "british airways", "united", "delta",
             ))
+            or bool(re.search(r"\bair\b", combined))
             or bool(re.search(r"\b[a-z0-9]{2}\s*-\s*\d{2,4}\b", t_low))
             or col_low in {"airline", "carrier", "flight no", "flight number", "outbound flight"}
         )
         if is_flight:
             dist = std_val or 0.0
-            if dist < 1500:
+            if "business class" in combined:
+                return ("flight_short_business", None) if dist < 3700 else ("flight_long_business", None)
+            # EPA Hub 2025 Table 10 thresholds: <300 mi (483 km), 300-2300 mi (483-3700 km), >=2300 mi (3700 km)
+            if dist < 483:
                 return "flight_short", None
             if dist <= 3700:
                 return "flight_medium", None
             return "flight_long", None
 
-        if any(k in combined for k in ("train", "rail", "irctc", "express", "vande bharat", "shatabdi", "eurostar")):
+        if any(k in combined for k in ("eurostar", "international rail")):
+            return "rail_international", None
+        if any(k in combined for k in ("train", "rail", "irctc", "express", "vande bharat", "shatabdi")):
             return "rail", None
 
-        if any(k in combined for k in ("car", "cab", "taxi", "uber", "ola", "rental", "sedan", "suv", "bus", "coach")):
+        if any(k in combined for k in ("cab", "taxi", "uber", "ola")):
+            return "taxi", None
+        if any(k in combined for k in ("bus", "coach")):
+            return "travel_bus_coach", None
+        if any(k in combined for k in ("suv", "pickup", "light truck", "minivan")):
+            return "light_duty_truck_suv", None
+        if any(k in combined for k in ("car", "rental", "sedan")):
             return "rental_car", None
 
         return None, f"No matching travel factor for '{raw_type or raw_subtype}'"
 
     # ── Category 7: Employee Commuting ──
     if category == "Commute":
+        if std_unit == "hour" and any(k in combined for k in ("wfh", "work from home", "homeworking", "remote")):
+            return "homeworking", None
         if any(k in combined for k in ("bike", "bicycle", "cycle", "walk", "wfh", "work from home")):
             return "bike", None
-        if any(k in combined for k in ("metro", "subway", "local train", "suburban")):
+        if any(k in combined for k in ("tram", "light rail")):
+            return "light_rail_tram", None
+        if any(k in combined for k in ("local train", "suburban", "commuter rail")):
+            return "commuter_rail", None
+        if any(k in combined for k in ("metro", "subway", "underground", "tube")):
             return "metro", None
         if any(k in combined for k in ("bus", "shuttle", "bmtc", "best", "dtc")):
             return "bus", None
@@ -119,12 +193,22 @@ def normalize_activity_key(
             return "two_wheeler", None
         if any(k in combined for k in ("auto", "rickshaw")):
             return "auto_rickshaw", None
-        if any(k in combined for k in ("ev", "electric")) or t_low == "ev":
+        if any(k in combined for k in ("phev", "plug-in", "plugin")):
+            return "car_phev", None
+        if any(k in combined for k in ("ev", "electric", "bev")) or t_low == "ev":
             return "car_ev", None
+        if "hybrid" in combined:
+            return "car_hybrid", None
+        if "cng" in combined:
+            return "car_cng", None
+        if "lpg" in combined:
+            return "car_lpg", None
         if "diesel" in combined:
             return "car_diesel", None
-        if any(k in combined for k in ("petrol", "car", "cng", "hybrid", "hatchback", "sedan", "carpool")):
+        if any(k in combined for k in ("petrol", "gasoline")):
             return "car_petrol", None
+        if any(k in combined for k in ("car", "hatchback", "sedan", "carpool")):
+            return "car_unknown", None
 
         return None, f"No matching commute factor for '{raw_type or raw_subtype}'"
 
@@ -292,9 +376,10 @@ def _process_single_dataframe(
             std_val, std_unit, unit_err = clean_and_convert_unit(
                 nights_input, "room-night", "room-night", "Travel"
             )
+            hotel_key = _resolve_hotel_key(row_dict)
             ok, kg = _insert_single_activity(
                 cur, factor_master, batch_id, 6, confidence_score,
-                "hotel_stay", "hotel_stay", std_val, std_unit, unit_err, None,
+                hotel_key, hotel_key, std_val, std_unit, unit_err, None,
                 iso_date, raw_dept, raw_emp, row_dict,
             )
             if ok:
@@ -327,7 +412,7 @@ def _process_single_dataframe(
                 payload_out["_commute_normalization"] = f"{' '.join(parts_note)} = {std_val} km"
 
         norm_key, key_err = normalize_activity_key(
-            row_cat, raw_type, raw_sub, std_val, std_unit, mapping.get("activity_type") or ""
+            row_cat, raw_type, raw_sub, std_val, std_unit, mapping.get("activity_type") or "", row_dict
         )
 
         # Special subcase: Travel sheet with flight numbers AND Hotel Nights, but NO flight distance column (e.g. test_07.docx)
@@ -355,9 +440,10 @@ def _process_single_dataframe(
             nights_num = _parse_positive_number(raw_nights)
             hotel_payload = dict(row_dict)
             hotel_payload["_companion_lodging"] = f"{nights_num:g} room-nights extracted from trip row"
+            hotel_key = _resolve_hotel_key(row_dict)
             ok_h, kg_h = _insert_single_activity(
                 cur, factor_master, batch_id, 6, confidence_score,
-                "hotel_stay", "hotel_stay", round(nights_num, 4), "room-night",
+                hotel_key, hotel_key, round(nights_num, 4), "room-night",
                 None, None, iso_date, raw_dept, raw_emp, hotel_payload,
             )
             if ok_h:

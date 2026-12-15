@@ -18,4 +18,6 @@ dependencies = [
     "PyJWT",
     "scikit-learn",
     "joblib",
+    "httpx",
+    "sqlalchemy>=2.0",
 ]

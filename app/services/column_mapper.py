@@ -49,10 +49,12 @@ FIELD_ALIASES = {
         "days in office", "working days", "office days",
     ],
     "activity_value": [
-        "distance", "distance km", "distance miles", "haul km", "passenger km",
-        "one way km", "approx km one way", "home to campus km", "round trip km",
-        "commute distance", "qty", "quantity", "quantity kg", "amount",
-        "weight", "weight kg", "approx wt kg", "mass kg", "net weight", "waste weight", "tonnes",
+        "distance", "distance km", "distance kms", "distance miles", "distance mi",
+        "haul km", "passenger km", "passenger miles", "mileage", "miles",
+        "one way km", "one way miles", "approx km one way", "home to campus km",
+        "round trip km", "round trip miles", "commute distance", "qty", "quantity",
+        "quantity kg", "amount", "weight", "weight kg", "approx wt kg", "mass kg",
+        "net weight", "waste weight", "tonnes",
     ],
     "unit": [
         "unit", "units", "uom", "unit of measure", "measurement unit",
@@ -93,9 +95,9 @@ def extract_unit_hint_from_header(col_name: str) -> str:
         return ""
     norm = _norm_header(col_name)
     tokens = set(norm.split())
-    if tokens & {"km", "kms", "kilometer", "kilometers"} or "one way km" in norm:
+    if tokens & {"km", "kms", "pkm", "vkm", "kilometer", "kilometers", "kilometre", "kilometres"} or "one way km" in norm:
         return "km"
-    if tokens & {"mile", "miles", "mi"}:
+    if tokens & {"mile", "miles", "mi", "mileage", "pmi"} or "one way miles" in norm:
         return "miles"
     if tokens & {"kg", "kgs", "kilogram", "kilograms"}:
         return "kg"

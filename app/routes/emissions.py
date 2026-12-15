@@ -23,15 +23,18 @@ def _serialize_emission_row(r, include_payload: bool = False) -> dict:
     co2_kg = float(r["total_co2e_kg"])
     std_unit = _clean_val(r["standard_unit"]) or ""
     fac_unit = _clean_val(r.get("factor_unit")) or std_unit
+    scope_cat = int(r["detected_category"]) if pd.notna(r["detected_category"]) else None
     item = {
         "activity_id": int(r["activity_id"]),
         "batch_id": int(r["batch_id"]),
-        "scope_category": int(r["detected_category"]) if pd.notna(r["detected_category"]) else None,
+        "scope_category": scope_cat,
+        "detected_category": scope_cat,
         "activity_type": _clean_val(r["activity_type"]),
         "standard_value": std_val,
         "standard_unit": std_unit,
         "factor_id": int(r["factor_id"]),
         "co2e_factor": fac_val,
+        "factor_unit": fac_unit,
         "total_co2e_kg": co2_kg,
         "total_co2e_tonnes": float(r["total_co2e_tonnes"]),
         "date_occurred": str(r["date_occurred"]) if pd.notna(r["date_occurred"]) else None,

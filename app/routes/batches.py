@@ -14,6 +14,8 @@ def _clean_val(v):
 
 def _serialize_batch_row(r) -> dict:
     ts = r["upload_timestamp"]
+    cat = _clean_val(r["detected_category"])
+    conf = round(float(r["confidence_score"]), 3) if pd.notna(r["confidence_score"]) else None
     return {
         "batch_id": int(r["batch_id"]),
         "filename": r["filename"],
@@ -23,8 +25,10 @@ def _serialize_batch_row(r) -> dict:
         "file_hash_sha256": _clean_val(r.get("file_hash_sha256")),
         "raw_columns": r["raw_columns"],
         "ingested_by_user": r["ingested_by_user"],
-        "category": _clean_val(r["detected_category"]),
-        "confidence": round(float(r["confidence_score"]), 3) if pd.notna(r["confidence_score"]) else None,
+        "category": cat,
+        "detected_category": cat,
+        "confidence": conf,
+        "confidence_score": conf,
     }
 
 

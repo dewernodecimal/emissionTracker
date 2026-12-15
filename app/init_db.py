@@ -1,179 +1,160 @@
-"""Idempotent PostgreSQL Schema & Reference Data Bootstrapper.
+"""Idempotent PostgreSQL Schema & Reference Data Bootstrapper (Powered by SQLAlchemy 2.0 Models).
 
 Can be executed standalone (`python -m app.init_db`) or called automatically at app startup
-so a fresh clone initializes all 7 tables, indexes, and official Scope 3 emission factors cleanly.
+(`app/api.py` lifespan & `app/main.py` boot). On a fresh clone, it:
+1. Automatically creates the target PostgreSQL database if missing (`ensure_database_exists()`),
+2. Builds all 9 tables, constraints, and indexes directly from `app/models.py` (`Base.metadata.create_all`),
+3. Seeds all 3 official data sources, 66 Scope 3 emission factors, and the initial Admin account.
 """
-from app.database import get_connection
+from decimal import Decimal
+from sqlalchemy import select
+
+from app.database import ensure_database_exists, get_engine, get_session_factory
+from app.models import Base, DataSource, EmissionFactor, User
 from app.services.auth_service import _hash_password
 
 _initialized = False
 
+DEFAULT_SOURCES = [
+    ("EPA GHG Emission Factors Hub", 2025, "https://www.epa.gov/climateleadership/ghg-emission-factors-hub"),
+    ("UK DEFRA Conversion Factors", 2024, "https://www.gov.uk/government/publications/greenhouse-gas-reporting-conversion-factors-2024"),
+    ("EPA WARM v15.2", 2020, "https://www.epa.gov/warm"),
+]
+
 DEFAULT_FACTORS = [
-    # Category 6: Business Travel
-    ("EPA GHG Emission Factors Hub", 6, "Travel", "flight_short", "passenger-km", 0.158),
-    ("EPA GHG Emission Factors Hub", 6, "Travel", "flight_medium", "passenger-km", 0.130),
-    ("EPA GHG Emission Factors Hub", 6, "Travel", "flight_long", "passenger-km", 0.148),
-    ("EPA GHG Emission Factors Hub", 6, "Travel", "rail", "passenger-km", 0.035),
-    ("EPA GHG Emission Factors Hub", 6, "Travel", "rental_car", "km", 0.171),
-    ("UK DEFRA Conversion Factors", 6, "Travel", "hotel_stay", "room-night", 26.500),
-    # Category 7: Employee Commuting
-    ("EPA GHG Emission Factors Hub", 7, "Commute", "car_petrol", "km", 0.171),
-    ("EPA GHG Emission Factors Hub", 7, "Commute", "car_diesel", "km", 0.168),
-    ("UK DEFRA Conversion Factors", 7, "Commute", "car_ev", "km", 0.050),
-    ("EPA GHG Emission Factors Hub", 7, "Commute", "two_wheeler", "km", 0.053),
-    ("EPA GHG Emission Factors Hub", 7, "Commute", "auto_rickshaw", "km", 0.065),
-    ("EPA GHG Emission Factors Hub", 7, "Commute", "bus", "passenger-km", 0.089),
-    ("UK DEFRA Conversion Factors", 7, "Commute", "metro", "passenger-km", 0.029),
-    ("UK DEFRA Conversion Factors", 7, "Commute", "bike", "km", 0.000),
-    # Category 5: Waste Generated in Operations
-    ("EPA GHG Emission Factors Hub", 5, "Waste", "landfill_mixed", "kg", 0.520),
-    ("EPA GHG Emission Factors Hub", 5, "Waste", "recycling_paper", "kg", 0.021),
-    ("EPA GHG Emission Factors Hub", 5, "Waste", "recycling_mixed", "kg", 0.021),
-    ("EPA GHG Emission Factors Hub", 5, "Waste", "compost_food", "kg", 0.010),
-    ("EPA GHG Emission Factors Hub", 5, "Waste", "incineration", "kg", 0.021),
+    # Core & Granular Scope 3 Factors extracted from EPA Hub 2025, UK DEFRA 2024 v1.1, and EPA WARM v15.2
+    ("EPA GHG Emission Factors Hub", 6, "Travel", "flight_short", "passenger-km", 0.129822),
+    ("EPA GHG Emission Factors Hub", 6, "Travel", "flight_medium", "passenger-km", 0.080842),
+    ("EPA GHG Emission Factors Hub", 6, "Travel", "flight_long", "passenger-km", 0.102150),
+    ("EPA GHG Emission Factors Hub", 6, "Travel", "rail", "passenger-km", 0.060120),
+    ("EPA GHG Emission Factors Hub", 6, "Travel", "rental_car", "km", 0.185523),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "hotel_stay", "room-night", 38.782051),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "car_petrol", "km", 0.164500),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "car_diesel", "km", 0.169840),
+    ("EPA GHG Emission Factors Hub", 7, "Commute", "bus", "passenger-km", 0.041403),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "metro", "passenger-km", 0.027800),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "bike", "km", 0.000000),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "landfill_mixed", "kg", 0.639341),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "recycling_paper", "kg", 0.022046),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "compost_food", "kg", 0.121254),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "incineration", "kg", 0.473994),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "two_wheeler", "km", 0.113670),
+    ("EPA GHG Emission Factors Hub", 7, "Commute", "auto_rickshaw", "km", 0.065000),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "car_ev", "km", 0.047440),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "recycling_mixed", "kg", 0.099208),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "recycling_cardboard", "kg", 0.121254),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "recycling_plastics", "kg", 0.242508),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "recycling_metals", "kg", 0.253532),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "recycling_glass", "kg", 0.055116),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "recycling_ewaste", "kg", 0.022046),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "landfill_paper", "kg", 0.981057),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "landfill_food", "kg", 0.749572),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "landfill_yard", "kg", 0.396832),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "landfill_plastics", "kg", 0.022046),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "landfill_ewaste", "kg", 0.022046),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "landfill_construction", "kg", 0.022046),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "compost_yard", "kg", 0.154324),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "compost_mixed_organics", "kg", 0.143300),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "anaerobic_digestion_food", "kg", 0.121254),
+    ("EPA GHG Emission Factors Hub", 5, "Waste", "incineration_plastics", "kg", 2.579408),
+    ("EPA WARM v15.2", 5, "Waste", "warm_landfill_msw_no_recovery", "kg", 1.629470),
+    ("EPA WARM v15.2", 5, "Waste", "warm_landfill_msw_flaring", "kg", 0.816668),
+    ("EPA WARM v15.2", 5, "Waste", "warm_landfill_msw_energy_recovery", "kg", 0.429223),
+    ("EPA WARM v15.2", 5, "Waste", "warm_landfill_inert", "kg", 0.022327),
+    ("EPA WARM v15.2", 5, "Waste", "warm_landfill_wood", "kg", 0.182889),
+    ("EPA WARM v15.2", 5, "Waste", "warm_combustion_msw_gross", "kg", 0.428522),
+    ("UK DEFRA Conversion Factors", 5, "Waste", "defra_landfill_commercial", "kg", 0.520334),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "flight_domestic", "passenger-km", 0.272570),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "flight_short_economy", "passenger-km", 0.182870),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "flight_short_business", "passenger-km", 0.274300),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "flight_long_economy", "passenger-km", 0.200110),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "flight_long_business", "passenger-km", 0.580280),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "flight_international", "passenger-km", 0.175800),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "taxi", "km", 0.208050),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "travel_bus_coach", "passenger-km", 0.027170),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "rail_national_uk", "passenger-km", 0.035460),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "rail_international", "passenger-km", 0.004460),
+    ("EPA GHG Emission Factors Hub", 6, "Travel", "light_duty_truck_suv", "km", 0.246459),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "hotel_stay_uk", "room-night", 10.400000),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "hotel_stay_us", "room-night", 16.100000),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "hotel_stay_india", "room-night", 58.900000),
+    ("UK DEFRA Conversion Factors", 6, "Travel", "hotel_stay_singapore", "room-night", 24.500000),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "car_hybrid", "km", 0.126070),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "car_cng", "km", 0.175140),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "car_lpg", "km", 0.197180),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "car_phev", "km", 0.108520),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "car_unknown", "km", 0.166910),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "light_rail_tram", "passenger-km", 0.028600),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "local_bus_uk", "passenger-km", 0.108460),
+    ("EPA GHG Emission Factors Hub", 7, "Commute", "commuter_rail", "passenger-km", 0.083253),
+    ("EPA GHG Emission Factors Hub", 7, "Commute", "motorcycle_us", "km", 0.233305),
+    ("UK DEFRA Conversion Factors", 7, "Commute", "homeworking", "hour", 0.333780),
 ]
 
 
 def init_database(force: bool = False):
-    """Create all tables, columns, indexes, reference factors, and initial admin if not present."""
+    """Auto-create database, create all ORM model tables/indexes, and seed reference data."""
     global _initialized
     if _initialized and not force:
         return
 
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS data_sources (
-                    id SERIAL PRIMARY KEY,
-                    source_name TEXT NOT NULL,
-                    version_year INTEGER,
-                    url TEXT
-                );
+    ensure_database_exists()
+    engine = get_engine()
 
-                CREATE TABLE IF NOT EXISTS users (
-                    user_id SERIAL PRIMARY KEY,
-                    full_name TEXT NOT NULL,
-                    email TEXT NOT NULL UNIQUE,
-                    password_hash TEXT NOT NULL,
-                    department TEXT,
-                    role TEXT DEFAULT 'employee',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
+    # Create all 9 tables, constraints, and indexes directly from SQLAlchemy ORM models
+    Base.metadata.create_all(bind=engine)
 
-                CREATE TABLE IF NOT EXISTS emission_factors (
-                    factor_id SERIAL PRIMARY KEY,
-                    source_id INTEGER NOT NULL REFERENCES data_sources(id),
-                    scope_category INTEGER NOT NULL CHECK (scope_category IN (5, 6, 7)),
-                    category_name TEXT NOT NULL,
-                    activity_type TEXT NOT NULL,
-                    unit TEXT NOT NULL,
-                    co2e_factor NUMERIC(12, 6) NOT NULL
-                );
+    SessionLocal = get_session_factory()
+    with SessionLocal() as session:
+        # 1. Seed official factor repositories
+        existing_sources = {
+            ds.source_name: ds for ds in session.scalars(select(DataSource)).all()
+        }
+        for s_name, s_year, s_url in DEFAULT_SOURCES:
+            if s_name not in existing_sources:
+                ds = DataSource(source_name=s_name, version_year=s_year, url=s_url)
+                session.add(ds)
+                session.flush()
+                existing_sources[s_name] = ds
 
-                CREATE TABLE IF NOT EXISTS upload_batches (
-                    batch_id SERIAL PRIMARY KEY,
-                    filename TEXT NOT NULL,
-                    upload_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    total_records INTEGER,
-                    file_size_bytes INTEGER,
-                    file_hash_sha256 TEXT,
-                    raw_columns JSONB,
-                    ingested_by_user TEXT,
-                    detected_category TEXT,
-                    confidence_score REAL,
-                    decided_by TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS standardized_activities (
-                    activity_id SERIAL PRIMARY KEY,
-                    batch_id INTEGER NOT NULL REFERENCES upload_batches(batch_id) ON DELETE CASCADE,
-                    detected_category INTEGER CHECK (detected_category IN (5, 6, 7)),
-                    confidence_score REAL CHECK (confidence_score >= 0.0 AND confidence_score <= 1.0),
-                    status TEXT DEFAULT 'calculated',
-                    activity_type TEXT NOT NULL,
-                    date_occurred DATE,
-                    department TEXT,
-                    employee_or_entity TEXT,
-                    raw_payload JSONB,
-                    standard_value NUMERIC(14, 4),
-                    standard_unit TEXT,
-                    review_reason TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS calculated_emissions (
-                    calc_id SERIAL PRIMARY KEY,
-                    activity_id INTEGER NOT NULL UNIQUE REFERENCES standardized_activities(activity_id) ON DELETE CASCADE,
-                    factor_id INTEGER NOT NULL REFERENCES emission_factors(factor_id),
-                    total_co2e_kg NUMERIC(14, 4) NOT NULL,
-                    total_co2e_tonnes NUMERIC(14, 6) NOT NULL,
-                    calculated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
-
-                CREATE TABLE IF NOT EXISTS factor_change_logs (
-                    log_id SERIAL PRIMARY KEY,
-                    factor_id INTEGER NOT NULL REFERENCES emission_factors(factor_id),
-                    activity_type TEXT NOT NULL,
-                    old_factor NUMERIC(12, 6) NOT NULL,
-                    new_factor NUMERIC(12, 6) NOT NULL,
-                    changed_by TEXT NOT NULL,
-                    reason TEXT,
-                    changed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
-
-                CREATE TABLE IF NOT EXISTS user_sessions (
-                    session_id TEXT PRIMARY KEY,
-                    jwt_token TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
-                CREATE INDEX IF NOT EXISTS idx_activities_batch ON standardized_activities(batch_id);
-                CREATE INDEX IF NOT EXISTS idx_activities_type ON standardized_activities(activity_type);
-                CREATE INDEX IF NOT EXISTS idx_emissions_factor ON calculated_emissions(factor_id);
-                CREATE INDEX IF NOT EXISTS idx_factors_lookup ON emission_factors(scope_category, activity_type);
-            """)
-
-            # Seed official factor repositories if empty
-            cur.execute("SELECT COUNT(*) FROM data_sources;")
-            if cur.fetchone()[0] == 0:
-                cur.execute("""
-                    INSERT INTO data_sources (source_name, version_year, url) VALUES
-                    ('EPA GHG Emission Factors Hub', 2025, 'https://www.epa.gov/climateleadership/ghg-emission-factors-hub'),
-                    ('UK DEFRA Conversion Factors', 2025, 'https://www.gov.uk/government/publications/greenhouse-gas-reporting-conversion-factors-2025');
-                """)
-
-            cur.execute("SELECT id, source_name FROM data_sources;")
-            source_map = {name: sid for sid, name in cur.fetchall()}
-
-            for src_name, scope_cat, cat_name, act_type, unit, factor_val in DEFAULT_FACTORS:
-                cur.execute("SELECT 1 FROM emission_factors WHERE activity_type = %s;", (act_type,))
-                if not cur.fetchone():
-                    cur.execute(
-                        """
-                        INSERT INTO emission_factors
-                            (source_id, scope_category, category_name, activity_type, unit, co2e_factor)
-                        VALUES (%s, %s, %s, %s, %s, %s);
-                        """,
-                        (source_map[src_name], scope_cat, cat_name, act_type, unit, factor_val),
+        # 2. Seed Scope 3 emission factors without overwriting admin updates
+        existing_types = set(
+            session.scalars(select(EmissionFactor.activity_type)).all()
+        )
+        for src_name, scope_cat, cat_name, act_type, unit, factor_val in DEFAULT_FACTORS:
+            if act_type not in existing_types:
+                session.add(
+                    EmissionFactor(
+                        source_id=existing_sources[src_name].id,
+                        scope_category=scope_cat,
+                        category_name=cat_name,
+                        activity_type=act_type,
+                        unit=unit,
+                        co2e_factor=Decimal(f"{factor_val:.6f}"),
                     )
+                )
+                existing_types.add(act_type)
 
-            # Seed default admin once without overwriting future password updates
-            cur.execute(
-                """
-                INSERT INTO users (full_name, email, password_hash, department, role)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (email) DO NOTHING;
-                """,
-                ("Admin", "xyz@gmail.com", _hash_password("123456"), "Administration", "admin"),
+        # 3. Seed default Admin account once without overwriting password changes
+        admin_exists = session.scalar(
+            select(User.user_id).where(User.email == "xyz@gmail.com")
+        )
+        if not admin_exists:
+            session.add(
+                User(
+                    full_name="Admin",
+                    email="xyz@gmail.com",
+                    password_hash=_hash_password("123456"),
+                    department="Administration",
+                    role="admin",
+                )
             )
 
-        conn.commit()
-        _initialized = True
-    finally:
-        conn.close()
+        session.commit()
+
+    _initialized = True
 
 
 if __name__ == "__main__":
     init_database(force=True)
-    print("Database schema and Scope 3 emission factors initialized successfully.")
+    print("Database, ORM model tables, and Scope 3 emission factors initialized successfully.")

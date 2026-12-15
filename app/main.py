@@ -1,5 +1,7 @@
 import sys
 import os
+import time
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import streamlit as st
@@ -7,27 +9,32 @@ import pandas as pd
 import altair as alt
 from app.config import MAX_FILE_SIZE_MB, MAX_FILE_SIZE_BYTES
 from app.init_db import init_database
-from app.services.table_service import process_uploaded_bytes
 from app.services.auth_service import (
-    register_user,
-    authenticate_user,
     ensure_default_admin,
-    create_session,
-    verify_session,
+    store_session_token,
+    get_session_token,
     revoke_session,
 )
-from app.services.db_service import (
-    log_upload_batch,
-    fetch_upload_batches,
-    fetch_emission_factors,
-    fetch_activities_and_emissions,
-    fetch_review_items,
-    update_emission_factor,
-    fetch_factor_change_logs,
-)
-from app.services.calculation_service import (
-    ingest_and_calculate_tables,
-    resolve_review_activity,
+from app.services.api_client import (
+    JWTAuthError,
+    APIPermissionError,
+    APIRequestError,
+    api_login,
+    api_signup,
+    api_validate_me,
+    api_logout,
+    api_get_dashboard_kpis,
+    api_get_dashboard_by_category,
+    api_get_recent_uploads,
+    api_ingest_file,
+    api_list_batches,
+    api_list_emissions,
+    api_get_emission_detail,
+    api_list_review_items,
+    api_resolve_review_item,
+    api_list_factors,
+    api_update_factor,
+    api_list_factor_logs,
 )
 
 init_database()
@@ -75,37 +82,42 @@ def inject_platform_css(is_auth: bool = False):
         section[data-testid="stSidebar"] * {
             color: #E2E8F0 !important;
         }
-        section[data-testid="stSidebar"] div[role="radiogroup"] > label > div:first-child {
-            display: none !important;
-        }
-        section[data-testid="stSidebar"] div[role="radiogroup"] > label {
-            padding: 10px 14px !important;
-            margin-bottom: 5px !important;
-            border-radius: 9px !important;
-            border: 1px solid transparent;
-            transition: all 0.16s ease;
-            width: 100%;
-            cursor: pointer;
-            background: transparent;
-        }
-        section[data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
-            background: rgba(255, 255, 255, 0.08) !important;
-        }
-        section[data-testid="stSidebar"] div[role="radiogroup"] > label[data-checked="true"],
-        section[data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) {
-            background: #4F75E8 !important;
-            border: 1px solid #698BF2 !important;
-            box-shadow: 0 4px 12px rgba(79, 117, 232, 0.35);
-        }
         section[data-testid="stSidebar"] div.stButton > button {
-            background: rgba(255, 255, 255, 0.08) !important;
-            border: 1px solid rgba(255, 255, 255, 0.2) !important;
-            color: #FFFFFF !important;
-            border-radius: 8px !important;
+            border-radius: 10px !important;
+            padding: 9px 14px !important;
             font-weight: 500 !important;
+            font-size: 13.5px !important;
+            justify-content: flex-start !important;
+            text-align: left !important;
+            transition: all 0.16s ease !important;
+            margin-bottom: 2px !important;
         }
-        section[data-testid="stSidebar"] div.stButton > button:hover {
+        section[data-testid="stSidebar"] div.stButton > button[kind="secondary"] {
+            background: transparent !important;
+            border: 1px solid transparent !important;
+            color: rgba(226, 232, 240, 0.92) !important;
+        }
+        section[data-testid="stSidebar"] div.stButton > button[kind="secondary"]:hover {
+            background: rgba(255, 255, 255, 0.08) !important;
+            color: #FFFFFF !important;
+        }
+        section[data-testid="stSidebar"] div.stButton > button[kind="primary"] {
             background: rgba(255, 255, 255, 0.16) !important;
+            border: 1px solid rgba(255, 255, 255, 0.24) !important;
+            color: #FFFFFF !important;
+            font-weight: 600 !important;
+            box-shadow: 0 4px 12px rgba(10, 20, 40, 0.22) !important;
+        }
+        .nav-group-divider {
+            border-top: 1px solid rgba(255, 255, 255, 0.12);
+            margin: 12px 2px 10px 2px;
+        }
+        .nav-group-title {
+            font-size: 12px;
+            font-weight: 600;
+            color: rgba(255, 255, 255, 0.72) !important;
+            letter-spacing: 0.02em;
+            margin: 0 0 6px 6px;
         }
 
         /* Sidebar Brand & User Card */
@@ -140,6 +152,17 @@ def inject_platform_css(is_auth: bool = False):
             letter-spacing: 0.05em;
             background: rgba(79, 117, 232, 0.35);
             color: #FFFFFF !important;
+        }
+        .jwt-badge {
+            display: inline-block;
+            margin-top: 7px;
+            padding: 2px 8px;
+            border-radius: 6px;
+            font-size: 10.5px;
+            font-family: 'JetBrains Mono', monospace;
+            background: rgba(16, 185, 129, 0.18);
+            border: 1px solid rgba(16, 185, 129, 0.38);
+            color: #A7F3D0 !important;
         }
 
         /* Top Corner Blue Wave Banner for Auth Page */
@@ -314,18 +337,35 @@ def render_header(eyebrow: str, title: str, subtitle: str):
     )
 
 
-def _complete_login(user_dict: dict):
-    """Store user in session_state and persist an opaque session handle (backed by 30-min JWT) in query params."""
-    st.session_state["user"] = user_dict
+def _complete_jwt_login(access_token: str):
+    """Store ONLY the signed JWT access_token in session_state (no raw user dict cache)."""
+    st.session_state["jwt_token"] = access_token
+    st.session_state.pop("auth_error_notice", None)
     st.query_params.clear()
-    st.query_params["sid"] = create_session(user_dict)
+    st.query_params["sid"] = store_session_token(access_token)
     st.rerun()
 
 
-# ── Authentication Page (2-Column Split matching ESG Reference) ──
+def _invalidate_jwt_and_redirect(notice: str = "Your 30-minute JWT session expired or was revoked. Please sign in again."):
+    """Clear invalid/expired JWT state and force re-authentication."""
+    if "sid" in st.query_params:
+        revoke_session(st.query_params["sid"])
+    st.session_state.pop("jwt_token", None)
+    st.session_state.pop("session_upload_cards", None)
+    st.session_state.pop("processed_upload_keys", None)
+    st.query_params.clear()
+    st.session_state["auth_error_notice"] = notice
+    st.rerun()
+
+
+# ── Authentication Page (Issues JWT via FastAPI POST /auth/login & POST /auth/signup) ──
 def show_auth_page():
     ensure_default_admin()
     inject_platform_css(is_auth=True)
+
+    notice = st.session_state.pop("auth_error_notice", None)
+    if notice:
+        st.warning(notice)
 
     left_col, right_col = st.columns([1.15, 1], gap="large")
 
@@ -335,7 +375,7 @@ def show_auth_page():
             <h1 class="auth-hero-title">Scope 3 ESG Data Management</h1>
             <p class="auth-hero-lead">
                 Streamline corporate sustainability reporting with automated activity ingestion,
-                AI-driven Scope 3 classification, and an auditable PostgreSQL emissions ledger.
+                AI-driven Scope 3 classification, and a JWT-protected PostgreSQL emissions ledger.
             </p>
             <div style="font-size:13.5px;font-weight:600;color:#15294E;margin-bottom:14px;">
                 With this platform, your team can:
@@ -343,8 +383,8 @@ def show_auth_page():
             <div class="esg-bullet"><div class="esg-dot"></div><div>Ingest and validate multi-format operational files (CSV, Excel, Word) with ease.</div></div>
             <div class="esg-bullet"><div class="esg-dot"></div><div>Automatically classify Scope 3 Categories 5 (Waste), 6 (Business Travel), and 7 (Employee Commuting).</div></div>
             <div class="esg-bullet"><div class="esg-dot"></div><div>Visualize sustainability KPIs and emission factor coverage through analytical dashboards.</div></div>
-            <div class="esg-bullet"><div class="esg-dot"></div><div>Maintain standardized emission factors aligned with EPA GHG Hub and UK DEFRA repositories.</div></div>
-            <div class="esg-bullet"><div class="esg-dot"></div><div>Audit, trace, and verify every uploaded dataset across the entire ESG reporting workflow.</div></div>
+            <div class="esg-bullet"><div class="esg-dot"></div><div>Maintain standardized emission factors aligned with EPA GHG Hub, UK DEFRA, and EPA WARM repositories.</div></div>
+            <div class="esg-bullet"><div class="esg-dot"></div><div>Enforce signed JWT Bearer authentication and role-based access across every page and API action.</div></div>
             """,
             unsafe_allow_html=True,
         )
@@ -362,11 +402,11 @@ def show_auth_page():
                         if not email.strip().lower().endswith("@gmail.com"):
                             st.error("Please enter a valid @gmail.com address.")
                         else:
-                            ok, result = authenticate_user(email, password)
-                            if ok:
-                                _complete_login(result)
-                            else:
-                                st.error(result)
+                            try:
+                                auth_resp = api_login(email, password)
+                                _complete_jwt_login(auth_resp["access_token"])
+                            except (JWTAuthError, APIRequestError) as err:
+                                st.error(str(err))
 
             with signup_tab:
                 with st.form("signup_form"):
@@ -387,14 +427,14 @@ def show_auth_page():
                         if password != confirm_pw:
                             st.error("Passwords do not match.")
                         else:
-                            ok, result = register_user(full_name, email, password, None, role="employee")
-                            if ok:
-                                _complete_login(result)
-                            else:
-                                st.error(result)
+                            try:
+                                auth_resp = api_signup(full_name, email, password)
+                                _complete_jwt_login(auth_resp["access_token"])
+                            except (JWTAuthError, APIRequestError) as err:
+                                st.error(str(err))
 
 
-# ── Detail Drawers (Popups) ──
+# ── Detail Drawers (Popups — All Authenticated via Bearer JWT) ──
 def _dialog_stat_card(col, label: str, value: str):
     col.markdown(
         f"<div style='background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:12px 14px;height:100%;'>"
@@ -427,7 +467,7 @@ def show_batch_details(row):
 def show_factor_details(row):
     c1, c2 = st.columns(2)
     _dialog_stat_card(c1, "Scope Category", f"Category {row['scope_category']}")
-    _dialog_stat_card(c2, "CO₂e Factor", f"{float(row['co2e_factor']):.4f} kg / {row['unit']}")
+    _dialog_stat_card(c2, "CO₂e Factor", f"{float(row['co2e_factor']):.6f} kg / {row['unit']}")
     st.write("")
     st.markdown(f"**Category:** {row['category_name']}")
     st.markdown(f"**Activity Type:** {str(row['activity_type']).replace('_', ' ').title()}")
@@ -437,7 +477,16 @@ def show_factor_details(row):
 
 
 @st.dialog("Activity & Emission Details", width="large")
-def show_activity_details(row):
+def show_activity_details(jwt_token: str, activity_id: int):
+    try:
+        row = api_get_emission_detail(jwt_token, activity_id)
+    except JWTAuthError as err:
+        _invalidate_jwt_and_redirect(str(err))
+        return
+    except APIRequestError as err:
+        st.error(str(err))
+        return
+
     std_v = float(row["standard_value"] or 0)
     std_u = row.get("standard_unit") or ""
     fac_v = float(row["co2e_factor"] or 0)
@@ -447,25 +496,38 @@ def show_activity_details(row):
     _dialog_stat_card(c2, "Factor Recorded", f"#{row['factor_id']} ({fac_v:.4f})")
     _dialog_stat_card(c3, "Calculated CO₂e", f"{co2_v:,.2f} kg")
     st.write("")
-    st.markdown(f"**Calculation:** `{std_v:,.2f} {std_u} × {fac_v:.4f} kg/{row.get('factor_unit', std_u)} = {co2_v:,.4f} kg CO₂e`")
+    st.markdown(f"**Calculation:** `{std_v:,.2f} {std_u} × {fac_v:.6f} kg/{row.get('factor_unit', std_u)} = {co2_v:,.4f} kg CO₂e`")
     st.markdown(f"**Batch:** #{row['batch_id']}  ·  **Category:** Scope 3 Category {row['detected_category']}")
     st.markdown(f"**Activity Type:** {str(row['activity_type']).replace('_', ' ').title()}  ·  **Date:** {row['date_occurred'] or '—'}")
     st.markdown(f"**Department:** {row['department'] or '—'}  ·  **Entity:** {row['employee_or_entity'] or '—'}")
     st.markdown("**Original Row Data:**")
-    st.json(row["raw_payload"] or {})
+    st.json(row.get("raw_payload") or {})
 
 
 @st.dialog("Resolve Review List Item", width="large")
-def show_review_details(row):
-    cur_user = st.session_state.get("user") or {}
-    cur_is_admin = cur_user.get("role") == "admin"
+def show_review_details(jwt_token: str, row: dict):
     st.markdown(f"**Activity #{row['activity_id']}** from `{row['filename']}` (Batch #{row['batch_id']})")
     st.warning(f"Reason routed to review: {row['review_reason']}")
     st.markdown("**Original Row Data:**")
-    st.json(row["raw_payload"] or {})
+    st.json(row.get("raw_payload") or {})
 
-    df_fac = fetch_emission_factors()
-    if not df_fac.empty:
+    try:
+        factors_list = api_list_factors(jwt_token)
+    except JWTAuthError as err:
+        _invalidate_jwt_and_redirect(str(err))
+        return
+    except APIRequestError as err:
+        st.error(str(err))
+        return
+
+    if factors_list:
+        df_fac = pd.DataFrame(factors_list)
+        row_cat = row.get("detected_category")
+        if pd.notna(row_cat) and row_cat in (5, 6, 7):
+            # Put matching Scope 3 category factors first for quick selection
+            df_fac["_match"] = (df_fac["scope_category"] != int(row_cat)).astype(int)
+            df_fac = df_fac.sort_values(["_match", "scope_category", "activity_type"])
+
         st.divider()
         st.markdown("##### Assign Emission Factor & Calculate")
         with st.form(f"resolve_form_{row['activity_id']}"):
@@ -474,30 +536,38 @@ def show_review_details(row):
                 for _, r in df_fac.iterrows()
             }
             chosen_label = st.selectbox("Select Matching Emission Factor", list(fac_opts.keys()))
-            default_val = float(row["standard_value"]) if pd.notna(row["standard_value"]) and row["standard_value"] is not None and float(row["standard_value"]) >= 0 else 0.0
+            default_val = (
+                float(row["standard_value"])
+                if pd.notna(row.get("standard_value")) and row.get("standard_value") is not None and float(row["standard_value"]) >= 0
+                else 0.0
+            )
             std_val = st.number_input("Standardized Value (in factor's unit)", min_value=0.0, value=default_val, format="%.4f")
             if st.form_submit_button("Approve & Calculate CO₂e", type="primary", use_container_width=True):
-                resolve_review_activity(
-                    int(row["activity_id"]),
-                    fac_opts[chosen_label],
-                    std_val,
-                    user_email=cur_user.get("email"),
-                    is_admin=cur_is_admin,
-                )
-                st.success("Row calculated and moved to Activities & Emissions!")
-                st.rerun()
+                try:
+                    api_resolve_review_item(
+                        jwt_token=jwt_token,
+                        activity_id=int(row["activity_id"]),
+                        factor_id=fac_opts[chosen_label],
+                        standard_value=std_val,
+                    )
+                    st.success("Row calculated via JWT API and moved to Activities & Emissions!")
+                    st.rerun()
+                except JWTAuthError as err:
+                    _invalidate_jwt_and_redirect(str(err))
+                except (APIPermissionError, APIRequestError) as err:
+                    st.error(str(err))
 
 
-# ── Dashboard View ──
-def show_dashboard(user_email: str, is_admin: bool):
-    df_batches = fetch_upload_batches(user_email=user_email, is_admin=is_admin)
-    df_fac = fetch_emission_factors()
-    df_act = fetch_activities_and_emissions(user_email=user_email, is_admin=is_admin)
+# ── Dashboard View (100% JWT API Driven) ──
+def show_dashboard(jwt_token: str):
+    kpis = api_get_dashboard_kpis(jwt_token)
+    by_cat_resp = api_get_dashboard_by_category(jwt_token)
+    recent_uploads = api_get_recent_uploads(jwt_token, limit=6)
 
-    total_co2e_kg = float(df_act["total_co2e_kg"].fillna(0).sum()) if not df_act.empty else 0.0
-    total_batches = len(df_batches)
-    total_activities = len(df_act)
-    total_factors = len(df_fac)
+    total_co2e_kg = float(kpis["total_co2e_kg"])
+    total_batches = int(kpis["ingested_batches"])
+    total_activities = int(kpis["calculated_activities"])
+    total_factors = int(kpis["active_emission_factors"])
 
     render_header(
         "ESG Analytics",
@@ -545,7 +615,7 @@ def show_dashboard(user_email: str, is_admin: bool):
             <div class="kpi-light">
                 <div class="kpi-lbl-light">Active Emission Factors</div>
                 <p class="kpi-val-light">{total_factors}</p>
-                <div class="kpi-sub-light">EPA 2025 &amp; UK DEFRA factors</div>
+                <div class="kpi-sub-light">EPA 2025, WARM v15.2 &amp; DEFRA 2024</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -557,15 +627,20 @@ def show_dashboard(user_email: str, is_admin: bool):
     with left_col:
         with st.container(border=True):
             st.markdown("##### Emissions by Scope 3 Category")
-            if not df_act.empty and df_act["total_co2e_kg"].fillna(0).sum() > 0:
-                cat_names = {5: "Cat 5 · Waste", 6: "Cat 6 · Travel", 7: "Cat 7 · Commute"}
-                chart_df = df_act.copy()
-                chart_df["total_co2e_kg"] = pd.to_numeric(chart_df["total_co2e_kg"], errors="coerce").fillna(0.0)
-                chart_df["Category"] = chart_df["detected_category"].map(cat_names).fillna("Other")
-                grouped = chart_df.groupby("Category", as_index=False)["total_co2e_kg"].sum()
+            grand_total = float(by_cat_resp.get("grand_total_co2e_kg", 0.0))
+            if grand_total > 0:
+                short_names = {5: "Cat 5 · Waste", 6: "Cat 6 · Travel", 7: "Cat 7 · Commute"}
+                grouped = pd.DataFrame([
+                    {
+                        "Category": short_names.get(int(c["scope_category"]), f"Cat {c['scope_category']}"),
+                        "total_co2e_kg": float(c["total_co2e_kg"]),
+                    }
+                    for c in by_cat_resp.get("categories", [])
+                ])
                 y_col, y_title = "total_co2e_kg:Q", "Total CO₂e (kg)"
                 st.caption("Calculated greenhouse gas emissions by GHG Protocol category.")
             else:
+                df_fac = pd.DataFrame(api_list_factors(jwt_token))
                 grouped = df_fac.groupby("category_name", as_index=False)["factor_id"].count()
                 grouped.columns = ["Category", "Factors"]
                 y_col, y_title = "Factors:Q", "Configured Factors"
@@ -602,7 +677,7 @@ def show_dashboard(user_email: str, is_admin: bool):
         with st.container(border=True):
             st.markdown("##### Recent Uploads")
             st.caption("Latest datasets registered in PostgreSQL.")
-            if df_batches.empty:
+            if not recent_uploads:
                 st.markdown(
                     """
                     <div style="padding:36px 16px;text-align:center;color:#64748B;font-size:13px;">
@@ -612,7 +687,7 @@ def show_dashboard(user_email: str, is_admin: bool):
                     unsafe_allow_html=True,
                 )
             else:
-                for _, row in df_batches.head(6).iterrows():
+                for row in recent_uploads:
                     st.markdown(
                         f"""
                         <div class="recent-item">
@@ -624,25 +699,35 @@ def show_dashboard(user_email: str, is_admin: bool):
                     )
 
 
-# ── Session Restoration & Routing ──
+# ── Strict Per-Page / Per-Rerun JWT Validation Gate ──
 if "token" in st.query_params:
     st.query_params.clear()
 
-if "user" not in st.session_state and "sid" in st.query_params:
-    restored = verify_session(st.query_params["sid"])
-    if restored:
-        st.session_state["user"] = restored
+if "jwt_token" not in st.session_state and "sid" in st.query_params:
+    recovered_token = get_session_token(st.query_params["sid"])
+    if recovered_token:
+        st.session_state["jwt_token"] = recovered_token
     else:
         st.query_params.clear()
-        st.warning("Your 30-minute session expired. Please sign in again.")
+        st.session_state["auth_error_notice"] = "Your 30-minute JWT session expired. Please sign in again."
 
-if "user" not in st.session_state:
+jwt_token = st.session_state.get("jwt_token")
+if not jwt_token:
     show_auth_page()
     st.stop()
 
+# Re-validate the active JWT signature, 30-min exp, revocation blacklist, and DB user on EVERY page switch / rerun
+try:
+    user = api_validate_me(jwt_token)
+except JWTAuthError:
+    _invalidate_jwt_and_redirect("Your 30-minute JWT token expired or was invalidated. Please sign in again.")
+    st.stop()
+
 inject_platform_css(is_auth=False)
-user = st.session_state["user"]
 is_admin = user.get("role") == "admin"
+
+exp_epoch = user.get("exp")
+mins_remaining = max(0, int((exp_epoch - time.time()) // 60)) if exp_epoch else 30
 
 with st.sidebar:
     st.markdown(
@@ -664,415 +749,435 @@ with st.sidebar:
                 <span class="role-badge">{role_txt}</span>
             </div>
             <div style="font-size:11.5px;opacity:0.8;">{user['email']}</div>
+            <div class="jwt-badge">JWT Verified · {mins_remaining}m left</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
+    nav_groups = [
+        ("Overview", [
+            ("Dashboard", ":material/dashboard:"),
+        ]),
+        ("Data & Emissions", [
+            ("Upload & Classify", ":material/cloud_upload:"),
+            ("Upload Batches", ":material/folder_open:"),
+            ("Activities & Emissions", ":material/bar_chart:"),
+            ("Review List", ":material/fact_check:"),
+        ]),
+    ]
     if is_admin:
-        nav_options = [
-            "Emission Factors",
-            "Factor Change Logs",
-            "Review List",
-            "Dashboard",
-            "Upload & Classify",
-            "Upload Batches",
-            "Activities & Emissions",
-        ]
-    else:
-        nav_options = [
-            "Dashboard",
-            "Upload & Classify",
-            "Activities & Emissions",
-            "Review List",
-            "Upload Batches",
-        ]
+        nav_groups.append((
+            "Governance & Factors", [
+                ("Emission Factors", ":material/tune:"),
+                ("Factor Change Logs", ":material/history:"),
+            ]
+        ))
 
-    page = st.radio("NAVIGATION", nav_options)
-    st.write("")
-    if st.button("Sign Out", use_container_width=True):
+    allowed_pages = [label for _, items in nav_groups for label, _ in items]
+    if st.session_state.get("current_page") not in allowed_pages:
+        st.session_state["current_page"] = "Dashboard"
+
+    for idx, (group_title, items) in enumerate(nav_groups):
+        if idx > 0:
+            st.markdown("<div class='nav-group-divider'></div>", unsafe_allow_html=True)
+        st.markdown(f"<div class='nav-group-title'>{group_title}</div>", unsafe_allow_html=True)
+        for label, icon_name in items:
+            is_active = st.session_state["current_page"] == label
+            if st.button(
+                label,
+                key=f"nav_{label}",
+                icon=icon_name,
+                type="primary" if is_active else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["current_page"] = label
+                st.rerun()
+
+    page = st.session_state["current_page"]
+    st.markdown("<div class='nav-group-divider'></div>", unsafe_allow_html=True)
+    if st.button("Sign Out", icon=":material/logout:", type="secondary", use_container_width=True):
+        try:
+            api_logout(jwt_token)
+        except Exception:
+            pass
         if "sid" in st.query_params:
             revoke_session(st.query_params["sid"])
-        st.session_state.pop("user", None)
+        st.session_state.pop("jwt_token", None)
+        st.session_state.pop("current_page", None)
         st.session_state.pop("session_upload_cards", None)
         st.session_state.pop("processed_upload_keys", None)
         st.query_params.clear()
         st.rerun()
 
 
-if page == "Dashboard":
-    show_dashboard(user_email=user["email"], is_admin=is_admin)
+# ── JWT-Protected Page Router ──
+try:
+    if page == "Dashboard":
+        show_dashboard(jwt_token=jwt_token)
 
-elif page == "Upload & Classify":
-    render_header(
-        "Data Ingestion",
-        "Upload & Classify Activity Files",
-        f"Supported formats: CSV, XLSX, XLS, DOCX (up to {MAX_FILE_SIZE_MB} MB). Automatically classified into Scope 3 categories.",
-    )
-
-    with st.container(border=True):
-        uploaded_files = st.file_uploader(
-            label="Select activity files to ingest",
-            type=["csv", "xlsx", "xls", "docx"],
-            accept_multiple_files=True,
+    elif page == "Upload & Classify":
+        render_header(
+            "Data Ingestion",
+            "Upload & Classify Activity Files",
+            f"Supported formats: CSV, XLSX, XLS, DOCX (up to {MAX_FILE_SIZE_MB} MB). Ingested via JWT-authenticated API.",
         )
 
-    session_cards = st.session_state.setdefault("session_upload_cards", [])
-    seen_keys = st.session_state.setdefault("processed_upload_keys", set())
+        with st.container(border=True):
+            uploaded_files = st.file_uploader(
+                label="Select activity files to ingest",
+                type=["csv", "xlsx", "xls", "docx"],
+                accept_multiple_files=True,
+            )
 
-    if uploaded_files:
-        for file in uploaded_files:
-            if file.size == 0:
-                st.warning(f"'{file.name}' is empty (0 bytes). Skipping.")
-                continue
-            if file.size > MAX_FILE_SIZE_BYTES:
-                mb = file.size / (1024 * 1024)
-                st.error(f"'{file.name}' is {mb:.1f} MB — exceeds the {MAX_FILE_SIZE_MB} MB limit.")
-                continue
+        session_cards = st.session_state.setdefault("session_upload_cards", [])
+        seen_keys = st.session_state.setdefault("processed_upload_keys", set())
 
-            upload_key = getattr(file, "file_id", f"{file.name}_{file.size}")
-            if upload_key not in seen_keys:
-                file_bytes = file.getvalue()
-                with st.spinner(f"Processing '{file.name}' (table extraction, classification, column mapping & CO₂e calculation)..."):
-                    try:
-                        parsed = process_uploaded_bytes(file.name, file_bytes)
-                    except Exception as err:
-                        st.error(f"Could not parse '{file.name}': {err}")
-                        continue
-
-                    batch_id = None
-                    calc_summary = None
-                    if parsed["has_table"]:
-                        df_tmp = parsed["primary_df"]
-                        all_tbls = parsed["tables"]
-                        clf_tmp = parsed["classification"]
-                        total_rows_all = sum(int(t["calc_df"].shape[0]) for t in all_tbls)
-                        combined_cols = []
-                        for t_item in all_tbls:
-                            for col_name in t_item["calc_df"].columns.tolist():
-                                if col_name not in combined_cols:
-                                    combined_cols.append(col_name)
-                        try:
-                            batch_id = log_upload_batch(
-                                file.name,
-                                df_tmp,
-                                file_bytes,
-                                user["email"],
-                                detected_category=clf_tmp["categories"],
-                                confidence_score=clf_tmp["confidence"],
-                                decided_by=clf_tmp["decided_by"],
-                                total_records_override=total_rows_all,
-                                all_columns=combined_cols,
-                            )
-                            if clf_tmp["categories"] != "Unknown":
-                                calc_summary = ingest_and_calculate_tables(
-                                    batch_id=batch_id,
-                                    tables=all_tbls,
-                                )
-                        except Exception as db_err:
-                            st.warning(f"Database logging error: {db_err}")
-
-                    seen_keys.add(upload_key)
-                    session_cards.insert(
-                        0,
-                        {
-                            "upload_key": upload_key,
-                            "filename": file.name,
-                            "size_bytes": file.size,
-                            "parsed": parsed,
-                            "batch_id": batch_id,
-                            "calc_summary": calc_summary,
-                        },
-                    )
-
-    if session_cards:
-        top_bar_l, top_bar_r = st.columns([5, 1])
-        with top_bar_r:
-            if st.button("Clear Results", use_container_width=True):
-                st.session_state["session_upload_cards"] = []
-                st.rerun()
-
-        for card in session_cards:
-            upload_key = card["upload_key"]
-            parsed = card["parsed"]
-            batch_id = card["batch_id"]
-            calc_summary = card["calc_summary"]
-
-            with st.container(border=True):
-                st.markdown(f"#### {card['filename']}")
-
-                if not parsed["has_table"]:
-                    st.warning(parsed["message"])
+        if uploaded_files:
+            for file in uploaded_files:
+                if file.size == 0:
+                    st.warning(f"'{file.name}' is empty (0 bytes). Skipping.")
+                    continue
+                if file.size > MAX_FILE_SIZE_BYTES:
+                    mb = file.size / (1024 * 1024)
+                    st.error(f"'{file.name}' is {mb:.1f} MB — exceeds the {MAX_FILE_SIZE_MB} MB limit.")
                     continue
 
-                df = parsed["primary_df"]
-                all_tables = parsed["tables"]
-                clf = parsed["classification"]
+                upload_key = getattr(file, "file_id", f"{file.name}_{file.size}")
+                if upload_key not in seen_keys:
+                    file_bytes = file.getvalue()
+                    with st.spinner(f"Ingesting '{file.name}' via JWT API (extraction, classification, column mapping & CO₂e calculation)..."):
+                        try:
+                            ingest_resp = api_ingest_file(jwt_token, file.name, file_bytes)
+                            card_payload = {
+                                "upload_key": upload_key,
+                                "filename": file.name,
+                                "size_bytes": file.size,
+                                "has_table": True,
+                                "ingest": ingest_resp,
+                            }
+                        except APIRequestError as err:
+                            if err.status_code == 422:
+                                card_payload = {
+                                    "upload_key": upload_key,
+                                    "filename": file.name,
+                                    "size_bytes": file.size,
+                                    "has_table": False,
+                                    "message": str(err),
+                                }
+                            else:
+                                st.error(f"Could not process '{file.name}': {err}")
+                                continue
 
-                total_rows_card = sum(int(t["calc_df"].shape[0]) for t in all_tables)
-                batch_pill = f"<span class='meta-pill'>Batch #{batch_id}</span>" if batch_id else ""
-                tables_pill = (
-                    f"<span class='meta-pill'>{len(all_tables)} tables extracted</span>"
-                    if len(all_tables) > 1
-                    else ""
-                )
-                st.markdown(
-                    f"""
-                    <div style="margin: 6px 0 10px 0;">
-                        {batch_pill}
-                        <span class="meta-pill">{card['size_bytes'] / 1024:.1f} KB</span>
-                        <span class="meta-pill">{total_rows_card} rows</span>
-                        <span class="meta-pill">{df.shape[1]} columns</span>
-                        {tables_pill}
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
+                        seen_keys.add(upload_key)
+                        session_cards.insert(0, card_payload)
 
-                if parsed["primary_title"]:
-                    st.caption(f"Note: *{parsed['primary_title']}*")
+        if session_cards:
+            top_bar_l, top_bar_r = st.columns([5, 1])
+            with top_bar_r:
+                if st.button("Clear Results", use_container_width=True):
+                    st.session_state["session_upload_cards"] = []
+                    st.rerun()
 
-                if st.toggle("Preview Extracted Table", value=True, key=f"preview_{upload_key}"):
-                    if len(all_tables) == 1:
-                        st.dataframe(df, use_container_width=True, hide_index=True)
-                    else:
-                        tab_labels = [f"Table {t['index']} ({len(t['df'])} rows)" for t in all_tables]
-                        t_tabs = st.tabs(tab_labels)
-                        for t_tab, t_info in zip(t_tabs, all_tables):
-                            with t_tab:
-                                if t_info["title"]:
-                                    st.caption(f"Skipped title rows: *{t_info['title']}*")
-                                st.dataframe(t_info["df"], use_container_width=True, hide_index=True)
+            for card in session_cards:
+                upload_key = card["upload_key"]
+                with st.container(border=True):
+                    st.markdown(f"#### {card['filename']}")
 
-                category = clf["categories"]
-                conf_pct = f"{float(clf['confidence']):.1%}" if clf.get("confidence") is not None else "—"
-                reason = clf["reason"]
+                    if not card.get("has_table"):
+                        st.warning(card.get("message", "No extractable table found."))
+                        continue
 
-                badge_styles = {
-                    "Travel": ("cat-travel", "Category 6 · Business Travel"),
-                    "Commute": ("cat-commute", "Category 7 · Employee Commuting"),
-                    "Waste": ("cat-waste", "Category 5 · Waste Generated in Operations"),
-                }
+                    ingest = card["ingest"]
+                    batch_id = ingest.get("batch_id")
+                    calc_summary = ingest.get("calculation")
+                    tables_preview = ingest.get("tables_preview") or []
+                    total_rows_card = int(ingest.get("total_rows", 0))
+                    headers_count = len(ingest.get("headers") or [])
+                    tables_count = int(ingest.get("tables_found", len(tables_preview)))
 
-                conf_pill_html = (
-                    f"<span class='meta-pill' style='padding:7px 12px;font-weight:600;color:#15294E;'>"
-                    f"Confidence: {conf_pct}</span>"
-                )
-
-                detected = [c.strip() for c in category.split(",")]
-                if category == "Unknown" or not detected:
-                    st.markdown(f"<div style='margin:6px 0;'>{conf_pill_html}</div>", unsafe_allow_html=True)
-                    st.warning("Category: Unknown — could not map this file to Scope 3 Categories 5, 6, or 7.")
-                else:
-                    badges_html = "".join(
-                        f"<span class='cat-badge {badge_styles[c][0]}'>{badge_styles[c][1]}</span>"
-                        for c in detected
-                        if c in badge_styles
+                    batch_pill = f"<span class='meta-pill'>Batch #{batch_id}</span>" if batch_id else ""
+                    tables_pill = (
+                        f"<span class='meta-pill'>{tables_count} tables extracted</span>"
+                        if tables_count > 1
+                        else ""
                     )
-                    st.markdown(f"<div>{badges_html}{conf_pill_html}</div>", unsafe_allow_html=True)
-                    if len(detected) > 1:
-                        st.caption("Multi-category dataset detected — contains mixed Scope 3 records.")
-
-                if reason:
                     st.markdown(
-                        f"<div class='reason-box'><b>Classification Rationale:</b> {reason}</div>",
+                        f"""
+                        <div style="margin: 6px 0 10px 0;">
+                            {batch_pill}
+                            <span class="meta-pill">{card['size_bytes'] / 1024:.1f} KB</span>
+                            <span class="meta-pill">{total_rows_card} rows</span>
+                            <span class="meta-pill">{headers_count} columns</span>
+                            {tables_pill}
+                        </div>
+                        """,
                         unsafe_allow_html=True,
                     )
 
-                if calc_summary:
-                    st.write("")
-                    m1, m2, m3 = st.columns(3)
-                    m1.metric("Calculated Rows", calc_summary["calculated_rows"])
-                    m2.metric("Total CO₂e Calculated", f"{calc_summary['total_co2e_kg']:,.2f} kg")
-                    m3.metric("Routed to Review List", calc_summary["review_rows"])
+                    if ingest.get("skipped_title_text"):
+                        st.caption(f"Note: *{ingest['skipped_title_text']}*")
 
-                    if st.toggle("Show Column Mapping", value=False, key=f"colmap_{upload_key}"):
-                        t_sums = calc_summary.get("table_summaries") or []
-                        if len(t_sums) > 1:
-                            map_tabs = st.tabs([f"Table {ts['table_index']} ({ts['category']})" for ts in t_sums])
-                            for m_tab, ts in zip(map_tabs, t_sums):
-                                with m_tab:
-                                    mapped_pairs = [
-                                        {"Standard Schema Field": k.replace("_", " ").title(), "Matched File Column": v or "—"}
-                                        for k, v in ts["column_mapping"].items()
-                                    ]
-                                    st.dataframe(pd.DataFrame(mapped_pairs), use_container_width=True, hide_index=True)
+                    if tables_preview and st.toggle("Preview Extracted Table", value=True, key=f"preview_{upload_key}"):
+                        if len(tables_preview) == 1:
+                            t0 = tables_preview[0]
+                            df_p = pd.DataFrame(t0["rows"], columns=t0.get("columns") or None)
+                            st.dataframe(df_p, use_container_width=True, hide_index=True)
                         else:
-                            mapped_pairs = [
-                                {"Standard Schema Field": k.replace("_", " ").title(), "Matched File Column": v or "—"}
-                                for k, v in calc_summary["column_mapping"].items()
-                            ]
-                            st.dataframe(pd.DataFrame(mapped_pairs), use_container_width=True, hide_index=True)
+                            tab_labels = [f"Table {t['index']} ({len(t['rows'])} rows)" for t in tables_preview]
+                            t_tabs = st.tabs(tab_labels)
+                            for t_tab, t_info in zip(t_tabs, tables_preview):
+                                with t_tab:
+                                    if t_info.get("title"):
+                                        st.caption(f"Skipped title rows: *{t_info['title']}*")
+                                    df_t = pd.DataFrame(t_info["rows"], columns=t_info.get("columns") or None)
+                                    st.dataframe(df_t, use_container_width=True, hide_index=True)
 
-elif page == "Upload Batches":
-    render_header(
-        "Source File Audit",
-        "Upload Batches",
-        "Select any row to inspect its SHA-256 fingerprint, size, category, confidence, and detected column schema.",
-    )
-    df_batches = fetch_upload_batches(user_email=user["email"], is_admin=is_admin)
-    with st.container(border=True):
-        if df_batches.empty:
-            st.info("No upload batches logged yet.")
-        else:
-            display_batches = pd.DataFrame({
-                "Batch #": df_batches["batch_id"].apply(lambda x: f"#{x}"),
-                "File Name": df_batches["filename"],
-                "Category": df_batches["detected_category"].fillna("—"),
-                "Confidence": df_batches["confidence_score"].apply(
-                    lambda c: f"{float(c):.0%}" if pd.notna(c) and c is not None else "—"
-                ),
-                "Records": df_batches["total_records"].apply(lambda x: f"{int(x):,} rows"),
-                "File Size": df_batches["file_size_bytes"].apply(lambda b: f"{b / 1024:.1f} KB"),
-                "Uploaded On": pd.to_datetime(df_batches["upload_timestamp"]).dt.strftime("%d %b %Y · %I:%M %p"),
-            })
-            event = st.dataframe(
-                display_batches,
-                use_container_width=True,
-                hide_index=True,
-                on_select="rerun",
-                selection_mode="single-row",
-            )
-            if event.selection.rows:
-                show_batch_details(df_batches.iloc[event.selection.rows[0]].to_dict())
+                    category = ingest.get("categories") or "Unknown"
+                    conf_val = ingest.get("confidence")
+                    conf_pct = f"{float(conf_val):.1%}" if conf_val is not None else "—"
+                    reason = ingest.get("reason")
 
-elif page == "Activities & Emissions":
-    render_header(
-        "Results Ledger",
-        "Standardized Activities & Calculated Emissions",
-        "Every calculated row records its exact emission factor ID, converted standard value, and CO₂e output.",
-    )
-    df_act = fetch_activities_and_emissions(user_email=user["email"], is_admin=is_admin)
-    with st.container(border=True):
-        if df_act.empty:
-            st.info("No calculated emissions recorded yet. Upload an activity file in Upload & Classify.")
-        else:
-            display_act = pd.DataFrame({
-                "Activity #": df_act["activity_id"].apply(lambda x: f"#{x}"),
-                "Batch #": df_act["batch_id"].apply(lambda x: f"#{x}"),
-                "Scope": df_act["detected_category"].apply(lambda c: f"Category {c}"),
-                "Activity Type": df_act["activity_type"].astype(str).str.replace("_", " ").str.title(),
-                "Standard Value": df_act.apply(
-                    lambda r: f"{float(r['standard_value'] or 0):,.2f} {r['standard_unit'] or ''}", axis=1
-                ),
-                "Factor Recorded": df_act.apply(
-                    lambda r: f"#{r['factor_id']} ({float(r['co2e_factor']):.4f} kg/{r['factor_unit']})", axis=1
-                ),
-                "Total CO₂e": df_act["total_co2e_kg"].fillna(0).apply(lambda v: f"{float(v):,.2f} kg"),
-            })
-            event = st.dataframe(
-                display_act,
-                use_container_width=True,
-                hide_index=True,
-                on_select="rerun",
-                selection_mode="single-row",
-            )
-            if event.selection.rows:
-                show_activity_details(df_act.iloc[event.selection.rows[0]].to_dict())
+                    badge_styles = {
+                        "Travel": ("cat-travel", "Category 6 · Business Travel"),
+                        "Commute": ("cat-commute", "Category 7 · Employee Commuting"),
+                        "Waste": ("cat-waste", "Category 5 · Waste Generated in Operations"),
+                    }
 
-elif page == "Review List":
-    render_header(
-        "Exception Handling",
-        "Review List (Unmatched or Incomplete Rows)",
-        "Rows where no emission factor matched or the numeric value/unit needed manual verification. Click any row to assign a factor.",
-    )
-    df_rev = fetch_review_items(user_email=user["email"], is_admin=is_admin)
-    with st.container(border=True):
-        if df_rev.empty:
-            st.success("Review List is clear — all ingested activity rows matched an emission factor.")
-        else:
-            display_rev = pd.DataFrame({
-                "Activity #": df_rev["activity_id"].apply(lambda x: f"#{x}"),
-                "Batch #": df_rev["batch_id"].apply(lambda x: f"#{x}"),
-                "File Name": df_rev["filename"],
-                "Raw Activity": df_rev["activity_type"],
-                "Converted Value": df_rev.apply(
-                    lambda r: f"{float(r['standard_value']):,.2f} {r['standard_unit'] or ''}"
-                    if pd.notna(r["standard_value"]) and r["standard_value"] is not None
-                    else "—",
-                    axis=1,
-                ),
-                "Reason for Review": df_rev["review_reason"],
-            })
-            event = st.dataframe(
-                display_rev,
-                use_container_width=True,
-                hide_index=True,
-                on_select="rerun",
-                selection_mode="single-row",
-            )
-            if event.selection.rows:
-                show_review_details(df_rev.iloc[event.selection.rows[0]].to_dict())
+                    conf_pill_html = (
+                        f"<span class='meta-pill' style='padding:7px 12px;font-weight:600;color:#15294E;'>"
+                        f"Confidence: {conf_pct}</span>"
+                    )
 
-elif page == "Emission Factors" and is_admin:
-    render_header(
-        "Reference Repository",
-        "Scope 3 Emission Factors",
-        "Official EPA GHG Hub & UK DEFRA conversion factors. Select any row to view source metadata.",
-    )
-    df_fac = fetch_emission_factors()
-    with st.container(border=True):
-        if df_fac.empty:
-            st.info("No emission factors found.")
-        else:
-            display_fac = pd.DataFrame({
-                "Factor #": df_fac["factor_id"].apply(lambda x: f"#{x}"),
-                "Scope": df_fac["scope_category"].apply(lambda c: f"Category {c}"),
-                "Category": df_fac["category_name"],
-                "Activity Type": df_fac["activity_type"].astype(str).str.replace("_", " ").str.title(),
-                "Unit": df_fac["unit"],
-                "CO₂e Factor": df_fac["co2e_factor"].apply(lambda v: f"{float(v):.4f} kg"),
-            })
-            event = st.dataframe(
-                display_fac,
-                use_container_width=True,
-                hide_index=True,
-                on_select="rerun",
-                selection_mode="single-row",
-            )
-            if event.selection.rows:
-                show_factor_details(df_fac.iloc[event.selection.rows[0]].to_dict())
+                    detected = [c.strip() for c in category.split(",")]
+                    if category == "Unknown" or not detected:
+                        st.markdown(f"<div style='margin:6px 0;'>{conf_pill_html}</div>", unsafe_allow_html=True)
+                        st.warning("Category: Unknown — could not map this file to Scope 3 Categories 5, 6, or 7.")
+                    else:
+                        badges_html = "".join(
+                            f"<span class='cat-badge {badge_styles[c][0]}'>{badge_styles[c][1]}</span>"
+                            for c in detected
+                            if c in badge_styles
+                        )
+                        st.markdown(f"<div>{badges_html}{conf_pill_html}</div>", unsafe_allow_html=True)
+                        if len(detected) > 1:
+                            st.caption("Multi-category dataset detected — contains mixed Scope 3 records.")
 
-    if is_admin and not df_fac.empty:
-        st.write("")
+                    if reason:
+                        st.markdown(
+                            f"<div class='reason-box'><b>Classification Rationale:</b> {reason}</div>",
+                            unsafe_allow_html=True,
+                        )
+
+                    if calc_summary:
+                        st.write("")
+                        m1, m2, m3 = st.columns(3)
+                        m1.metric("Calculated Rows", calc_summary["calculated_rows"])
+                        m2.metric("Total CO₂e Calculated", f"{calc_summary['total_co2e_kg']:,.2f} kg")
+                        m3.metric("Routed to Review List", calc_summary["review_rows"])
+
+                        if st.toggle("Show Column Mapping", value=False, key=f"colmap_{upload_key}"):
+                            t_sums = calc_summary.get("table_summaries") or []
+                            if len(t_sums) > 1:
+                                map_tabs = st.tabs([f"Table {ts['table_index']} ({ts['category']})" for ts in t_sums])
+                                for m_tab, ts in zip(map_tabs, t_sums):
+                                    with m_tab:
+                                        mapped_pairs = [
+                                            {"Standard Schema Field": k.replace("_", " ").title(), "Matched File Column": v or "—"}
+                                            for k, v in ts["column_mapping"].items()
+                                        ]
+                                        st.dataframe(pd.DataFrame(mapped_pairs), use_container_width=True, hide_index=True)
+                            else:
+                                mapped_pairs = [
+                                    {"Standard Schema Field": k.replace("_", " ").title(), "Matched File Column": v or "—"}
+                                    for k, v in calc_summary["column_mapping"].items()
+                                ]
+                                st.dataframe(pd.DataFrame(mapped_pairs), use_container_width=True, hide_index=True)
+
+    elif page == "Upload Batches":
+        render_header(
+            "Source File Audit",
+            "Upload Batches",
+            "Select any row to inspect its SHA-256 fingerprint, size, category, confidence, and detected column schema.",
+        )
+        batches_list = api_list_batches(jwt_token)
+        df_batches = pd.DataFrame(batches_list)
         with st.container(border=True):
-            st.markdown("##### Update Emission Factor (Administrator)")
-            st.caption("Updates are written to PostgreSQL and logged in Factor Change Logs.")
-            with st.form("edit_factor_form"):
-                factor_options = {
-                    f"#{r['factor_id']} · {str(r['activity_type']).replace('_', ' ').title()} (Current: {float(r['co2e_factor']):.4f} kg / {r['unit']})": int(r["factor_id"])
-                    for _, r in df_fac.iterrows()
-                }
-                c_f1, c_f2 = st.columns([2, 1])
-                with c_f1:
-                    selected_label = st.selectbox("Select Factor", list(factor_options.keys()))
-                with c_f2:
-                    new_val = st.number_input("New CO₂e Factor (kg/unit)", min_value=0.0, format="%.6f")
-                reason = st.text_input("Reason for Change", placeholder="e.g. Updated to EPA 2025 Hub revision")
-                if st.form_submit_button("Update Factor", type="primary"):
-                    update_emission_factor(factor_options[selected_label], new_val, user["email"], reason)
-                    st.success("Emission factor updated and logged.")
-                    st.rerun()
+            if df_batches.empty:
+                st.info("No upload batches logged yet.")
+            else:
+                display_batches = pd.DataFrame({
+                    "Batch #": df_batches["batch_id"].apply(lambda x: f"#{x}"),
+                    "File Name": df_batches["filename"],
+                    "Category": df_batches["detected_category"].fillna("—"),
+                    "Confidence": df_batches["confidence_score"].apply(
+                        lambda c: f"{float(c):.0%}" if pd.notna(c) and c is not None else "—"
+                    ),
+                    "Records": df_batches["total_records"].apply(lambda x: f"{int(x):,} rows"),
+                    "File Size": df_batches["file_size_bytes"].apply(lambda b: f"{b / 1024:.1f} KB"),
+                    "Uploaded On": pd.to_datetime(df_batches["upload_timestamp"]).dt.strftime("%d %b %Y · %I:%M %p"),
+                })
+                event = st.dataframe(
+                    display_batches,
+                    use_container_width=True,
+                    hide_index=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                )
+                if event.selection.rows:
+                    show_batch_details(df_batches.iloc[event.selection.rows[0]].to_dict())
 
-elif page == "Factor Change Logs" and is_admin:
-    render_header(
-        "Governance & Audit",
-        "Emission Factor Change Logs",
-        "Audit trail of administrator updates to Scope 3 emission factors.",
-    )
-    df_logs = fetch_factor_change_logs()
-    with st.container(border=True):
-        if df_logs.empty:
-            st.info("No emission factor changes have been logged yet.")
-        else:
-            display_logs = pd.DataFrame({
-                "Log #": df_logs["log_id"].apply(lambda x: f"#{x}"),
-                "Factor #": df_logs["factor_id"].apply(lambda x: f"#{x}"),
-                "Activity Type": df_logs["activity_type"].astype(str).str.replace("_", " ").str.title(),
-                "Previous Value": df_logs["old_factor"].apply(lambda v: f"{float(v):.4f} kg"),
-                "Updated Value": df_logs["new_factor"].apply(lambda v: f"{float(v):.4f} kg"),
-                "Updated By": df_logs["changed_by"],
-                "Justification": df_logs["reason"].fillna("—"),
-                "Updated On": pd.to_datetime(df_logs["changed_at"]).dt.strftime("%d %b %Y · %I:%M %p"),
-            })
-            st.dataframe(display_logs, use_container_width=True, hide_index=True)
+    elif page == "Activities & Emissions":
+        render_header(
+            "Results Ledger",
+            "Standardized Activities & Calculated Emissions",
+            "Every calculated row records its exact emission factor ID, converted standard value, and CO₂e output.",
+        )
+        emissions_list = api_list_emissions(jwt_token)
+        df_act = pd.DataFrame(emissions_list)
+        with st.container(border=True):
+            if df_act.empty:
+                st.info("No calculated emissions recorded yet. Upload an activity file in Upload & Classify.")
+            else:
+                display_act = pd.DataFrame({
+                    "Activity #": df_act["activity_id"].apply(lambda x: f"#{x}"),
+                    "Batch #": df_act["batch_id"].apply(lambda x: f"#{x}"),
+                    "Scope": df_act["detected_category"].apply(lambda c: f"Category {c}"),
+                    "Activity Type": df_act["activity_type"].astype(str).str.replace("_", " ").str.title(),
+                    "Standard Value": df_act.apply(
+                        lambda r: f"{float(r['standard_value'] or 0):,.2f} {r['standard_unit'] or ''}", axis=1
+                    ),
+                    "Factor Recorded": df_act.apply(
+                        lambda r: f"#{r['factor_id']} ({float(r['co2e_factor']):.4f} kg/{r['factor_unit']})", axis=1
+                    ),
+                    "Total CO₂e": df_act["total_co2e_kg"].fillna(0).apply(lambda v: f"{float(v):,.2f} kg"),
+                })
+                event = st.dataframe(
+                    display_act,
+                    use_container_width=True,
+                    hide_index=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                )
+                if event.selection.rows:
+                    selected_id = int(df_act.iloc[event.selection.rows[0]]["activity_id"])
+                    show_activity_details(jwt_token, selected_id)
+
+    elif page == "Review List":
+        render_header(
+            "Exception Handling",
+            "Review List (Unmatched or Incomplete Rows)",
+            "Rows where no emission factor matched or the numeric value/unit needed manual verification. Click any row to assign a factor.",
+        )
+        review_list = api_list_review_items(jwt_token)
+        df_rev = pd.DataFrame(review_list)
+        with st.container(border=True):
+            if df_rev.empty:
+                st.success("Review List is clear — all ingested activity rows matched an emission factor.")
+            else:
+                display_rev = pd.DataFrame({
+                    "Activity #": df_rev["activity_id"].apply(lambda x: f"#{x}"),
+                    "Batch #": df_rev["batch_id"].apply(lambda x: f"#{x}"),
+                    "File Name": df_rev["filename"],
+                    "Raw Activity": df_rev["activity_type"],
+                    "Converted Value": df_rev.apply(
+                        lambda r: f"{float(r['standard_value']):,.2f} {r['standard_unit'] or ''}"
+                        if pd.notna(r["standard_value"]) and r["standard_value"] is not None
+                        else "—",
+                        axis=1,
+                    ),
+                    "Reason for Review": df_rev["review_reason"],
+                })
+                event = st.dataframe(
+                    display_rev,
+                    use_container_width=True,
+                    hide_index=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                )
+                if event.selection.rows:
+                    show_review_details(jwt_token, df_rev.iloc[event.selection.rows[0]].to_dict())
+
+    elif page == "Emission Factors" and is_admin:
+        render_header(
+            "Reference Repository",
+            "Scope 3 Emission Factors",
+            "Official EPA GHG Hub 2025, UK DEFRA 2024 v1.1 & EPA WARM v15.2 conversion factors. Select any row to view source metadata.",
+        )
+        factors_list = api_list_factors(jwt_token)
+        df_fac = pd.DataFrame(factors_list)
+        with st.container(border=True):
+            if df_fac.empty:
+                st.info("No emission factors found.")
+            else:
+                display_fac = pd.DataFrame({
+                    "Factor #": df_fac["factor_id"].apply(lambda x: f"#{x}"),
+                    "Scope": df_fac["scope_category"].apply(lambda c: f"Category {c}"),
+                    "Category": df_fac["category_name"],
+                    "Activity Type": df_fac["activity_type"].astype(str).str.replace("_", " ").str.title(),
+                    "Unit": df_fac["unit"],
+                    "CO₂e Factor": df_fac["co2e_factor"].apply(lambda v: f"{float(v):.6f} kg"),
+                    "Source": df_fac.apply(lambda r: f"{r['source_name']} ({r['version_year']})", axis=1),
+                })
+                event = st.dataframe(
+                    display_fac,
+                    use_container_width=True,
+                    hide_index=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                )
+                if event.selection.rows:
+                    show_factor_details(df_fac.iloc[event.selection.rows[0]].to_dict())
+
+        if not df_fac.empty:
+            st.write("")
+            with st.container(border=True):
+                st.markdown("##### Update Emission Factor (Administrator)")
+                st.caption("Updates are authenticated via Admin JWT Bearer token and logged in Factor Change Logs.")
+                with st.form("edit_factor_form"):
+                    factor_options = {
+                        f"#{r['factor_id']} · {str(r['activity_type']).replace('_', ' ').title()} (Current: {float(r['co2e_factor']):.4f} kg / {r['unit']})": int(r["factor_id"])
+                        for _, r in df_fac.iterrows()
+                    }
+                    c_f1, c_f2 = st.columns([2, 1])
+                    with c_f1:
+                        selected_label = st.selectbox("Select Factor", list(factor_options.keys()))
+                    with c_f2:
+                        new_val = st.number_input("New CO₂e Factor (kg/unit)", min_value=0.0, format="%.6f")
+                    reason = st.text_input("Reason for Change", placeholder="e.g. Updated to EPA 2025 Hub revision")
+                    if st.form_submit_button("Update Factor", type="primary"):
+                        try:
+                            api_update_factor(jwt_token, factor_options[selected_label], new_val, reason)
+                            st.success("Emission factor updated via Admin JWT API and logged.")
+                            st.rerun()
+                        except APIPermissionError as err:
+                            st.error(str(err))
+                        except APIRequestError as err:
+                            st.error(str(err))
+
+    elif page == "Factor Change Logs" and is_admin:
+        render_header(
+            "Governance & Audit",
+            "Emission Factor Change Logs",
+            "Audit trail of administrator updates to Scope 3 emission factors.",
+        )
+        logs_list = api_list_factor_logs(jwt_token)
+        df_logs = pd.DataFrame(logs_list)
+        with st.container(border=True):
+            if df_logs.empty:
+                st.info("No emission factor changes have been logged yet.")
+            else:
+                display_logs = pd.DataFrame({
+                    "Log #": df_logs["log_id"].apply(lambda x: f"#{x}"),
+                    "Factor #": df_logs["factor_id"].apply(lambda x: f"#{x}"),
+                    "Activity Type": df_logs["activity_type"].astype(str).str.replace("_", " ").str.title(),
+                    "Previous Value": df_logs["old_factor"].apply(lambda v: f"{float(v):.6f} kg"),
+                    "Updated Value": df_logs["new_factor"].apply(lambda v: f"{float(v):.6f} kg"),
+                    "Updated By": df_logs["changed_by"],
+                    "Justification": df_logs["reason"].fillna("—"),
+                    "Updated On": pd.to_datetime(df_logs["changed_at"]).dt.strftime("%d %b %Y · %I:%M %p"),
+                })
+                st.dataframe(display_logs, use_container_width=True, hide_index=True)
+
+except JWTAuthError as auth_err:
+    _invalidate_jwt_and_redirect(str(auth_err))

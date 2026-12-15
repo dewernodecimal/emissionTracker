@@ -1,4 +1,6 @@
+import pandas as pd
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from app.config import MAX_FILE_SIZE_BYTES, MAX_FILE_SIZE_MB
 from app.routes.deps import get_current_user
 from app.services.calculation_service import ingest_and_calculate_tables
 from app.services.column_mapper import map_columns
@@ -12,6 +14,12 @@ async def _parse_upload(file: UploadFile) -> tuple[bytes, dict]:
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file is empty (0 bytes).")
+    if len(content) > MAX_FILE_SIZE_BYTES:
+        mb = len(content) / (1024 * 1024)
+        raise HTTPException(
+            status_code=413,
+            detail=f"'{file.filename}' is {mb:.1f} MB — exceeds the {MAX_FILE_SIZE_MB} MB limit.",
+        )
     try:
         parsed = process_uploaded_bytes(file.filename, content)
     except ValueError as err:
@@ -119,6 +127,18 @@ async def ingest_and_calculate_file(
             tables=all_tables,
         )
 
+    tables_preview = []
+    for t in all_tables:
+        df_disp = t["df"].head(300)
+        clean_df = df_disp.astype(object).where(pd.notna(df_disp), None)
+        tables_preview.append({
+            "index": t["index"],
+            "title": t["title"],
+            "columns": clean_df.columns.tolist(),
+            "rows": clean_df.to_dict(orient="records"),
+            "calc_row_count": int(t["calc_df"].shape[0]),
+        })
+
     return {
         "batch_id": batch_id,
         "filename": file.filename,
@@ -130,4 +150,5 @@ async def ingest_and_calculate_file(
         "confidence": clf["confidence"],
         "reason": clf["reason"],
         "calculation": calc_summary,
+        "tables_preview": tables_preview,
     }

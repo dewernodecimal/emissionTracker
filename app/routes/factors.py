@@ -1,25 +1,20 @@
 from typing import Optional
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
 from app.database import get_connection
-from app.routes.deps import require_admin
+from app.routes.deps import get_current_user, require_admin
+from app.schemas import EmissionFactorOut, UpdateFactorRequest
 from app.services.db_service import fetch_factor_change_logs, update_emission_factor
 
 router = APIRouter(prefix="/factors", tags=["7. Emission Factors (Admin)"])
 
 
-class UpdateFactorRequest(BaseModel):
-    co2e_factor: float = Field(..., ge=0.0, description="Updated CO2e conversion factor (kg CO2e per unit)")
-    reason: str = Field("", description="Audit justification for updating this emission factor")
-
-
-@router.get("", summary="List Emission Factors (Admin Only)")
+@router.get("", response_model=list[EmissionFactorOut], summary="List Emission Factors (JWT Required)")
 def list_emission_factors(
     scope_category: Optional[int] = Query(None, description="Optional filter by Scope 3 category: 5, 6, or 7"),
-    admin_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ):
-    """Return seeded EPA GHG Hub & UK DEFRA Scope 3 emission factors from PostgreSQL."""
+    """Return seeded EPA GHG Hub, UK DEFRA & EPA WARM Scope 3 emission factors from PostgreSQL."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -41,8 +36,10 @@ def list_emission_factors(
             {
                 "factor_id": r[0],
                 "source": r[1],
+                "source_name": r[1],
                 "version_year": r[2],
                 "source_url": r[3],
+                "url": r[3],
                 "scope_category": r[4],
                 "category_name": r[5],
                 "activity_type": r[6],
@@ -77,10 +74,10 @@ def get_factor_logs(admin_user: dict = Depends(require_admin)):
     return out
 
 
-@router.get("/{factor_id}", summary="Get Single Emission Factor Detail (Admin Only)")
+@router.get("/{factor_id}", summary="Get Single Emission Factor Detail (JWT Required)")
 def get_factor_detail(
     factor_id: int,
-    admin_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ):
     """Return full details and official EPA/DEFRA source metadata for a single emission factor."""
     conn = get_connection()
@@ -103,8 +100,10 @@ def get_factor_detail(
         return {
             "factor_id": r[0],
             "source": r[1],
+            "source_name": r[1],
             "version_year": r[2],
             "source_url": r[3],
+            "url": r[3],
             "scope_category": r[4],
             "category_name": r[5],
             "activity_type": r[6],

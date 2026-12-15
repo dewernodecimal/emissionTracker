@@ -1,18 +1,13 @@
 from typing import Optional
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
 from app.database import get_connection
 from app.routes.deps import get_current_user
+from app.schemas import ResolveReviewRequest
 from app.services.calculation_service import resolve_review_activity
 from app.services.db_service import fetch_review_items
 
 router = APIRouter(prefix="/review", tags=["5. Review List (Exceptions)"])
-
-
-class ResolveReviewRequest(BaseModel):
-    factor_id: int = Field(..., description="Target emission_factors.factor_id to assign")
-    standard_value: float = Field(..., ge=0.0, description="Standardized numeric activity value in the factor's unit")
 
 
 def _clean_val(v):
@@ -20,15 +15,20 @@ def _clean_val(v):
 
 
 def _serialize_review_row(r) -> dict:
+    scope_cat = int(r["detected_category"]) if pd.notna(r["detected_category"]) else None
     return {
         "activity_id": int(r["activity_id"]),
         "batch_id": int(r["batch_id"]),
         "filename": _clean_val(r["filename"]),
-        "scope_category": int(r["detected_category"]) if pd.notna(r["detected_category"]) else None,
+        "scope_category": scope_cat,
+        "detected_category": scope_cat,
         "activity_type": _clean_val(r["activity_type"]),
         "standard_value": float(r["standard_value"]) if pd.notna(r["standard_value"]) else None,
         "standard_unit": _clean_val(r["standard_unit"]),
         "review_reason": _clean_val(r["review_reason"]),
+        "date_occurred": str(r["date_occurred"]) if pd.notna(r.get("date_occurred")) else None,
+        "department": _clean_val(r.get("department")),
+        "employee_or_entity": _clean_val(r.get("employee_or_entity")),
         "raw_payload": r["raw_payload"] if isinstance(r["raw_payload"], dict) else None,
     }
 

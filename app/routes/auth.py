@@ -1,24 +1,18 @@
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
-from app.routes.deps import get_current_user
-from app.services.auth_service import authenticate_user, create_access_token, register_user
+from fastapi.security import HTTPAuthorizationCredentials
+from app.routes.deps import bearer_scheme, get_current_user
+from app.schemas import LoginRequest, SignUpRequest, TokenResponse
+from app.services.auth_service import (
+    authenticate_user,
+    create_access_token,
+    register_user,
+    revoke_access_token,
+)
 
 router = APIRouter(prefix="/auth", tags=["1. Authentication"])
 
 
-class SignUpRequest(BaseModel):
-    full_name: str = Field(..., examples=["Rohan Mehta"])
-    email: str = Field(..., examples=["rohan.mehta@gmail.com"])
-    password: str = Field(..., min_length=6, examples=["secret123"])
-    department: str = Field("", examples=["Sustainability"])
-
-
-class LoginRequest(BaseModel):
-    email: str = Field(..., examples=["rohan.mehta@gmail.com"])
-    password: str = Field(..., examples=["secret123"])
-
-
-@router.post("/signup", summary="Register Employee Account")
+@router.post("/signup", response_model=TokenResponse, summary="Register Employee Account")
 def signup(payload: SignUpRequest):
     """Create a new employee user in PostgreSQL and return a 30-minute JWT Bearer token."""
     ok, result = register_user(payload.full_name, payload.email, payload.password, payload.department)
@@ -34,7 +28,7 @@ def signup(payload: SignUpRequest):
     }
 
 
-@router.post("/login", summary="Authenticate & Issue JWT Token")
+@router.post("/login", response_model=TokenResponse, summary="Authenticate & Issue JWT Token")
 def login(payload: LoginRequest):
     """Verify credentials against PostgreSQL and return a 30-minute JWT Bearer access_token."""
     ok, result = authenticate_user(payload.email, payload.password)
@@ -50,7 +44,18 @@ def login(payload: LoginRequest):
     }
 
 
-@router.get("/me", summary="Get Current Authenticated User")
+@router.get("/me", summary="Validate JWT & Get Current Authenticated User")
 def get_me(current_user: dict = Depends(get_current_user)):
-    """Return the user profile and role decoded from the active JWT Bearer token."""
+    """Validate the Bearer JWT signature, expiry, revocation status, and DB user record."""
     return {"authenticated": True, "user": current_user}
+
+
+@router.post("/logout", summary="Revoke Active JWT Token")
+def logout(
+    creds: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    current_user: dict = Depends(get_current_user),
+):
+    """Revoke the caller's active JWT Bearer token so it can no longer be used on any page or endpoint."""
+    if creds and creds.credentials:
+        revoke_access_token(creds.credentials)
+    return {"message": "Logged out and JWT token revoked", "email": current_user["email"]}
