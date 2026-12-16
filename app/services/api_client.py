@@ -158,6 +158,14 @@ def api_list_batches(jwt_token: str, limit: int = 500) -> list[dict]:
     return _request("GET", "/batches", jwt_token=jwt_token, params={"limit": limit})
 
 
+def api_get_batch_activities(jwt_token: str, batch_id: int) -> list[dict]:
+    return _request("GET", f"/batches/{batch_id}/activities", jwt_token=jwt_token)
+
+
+def api_delete_batch(jwt_token: str, batch_id: int) -> dict:
+    return _request("DELETE", f"/batches/{batch_id}", jwt_token=jwt_token)
+
+
 # ── 5. Activities & Calculated Emissions (JWT Protected) ──
 def api_list_emissions(jwt_token: str, limit: int = 2000) -> list[dict]:
     return _request("GET", "/emissions", jwt_token=jwt_token, params={"limit": limit})

@@ -60,13 +60,21 @@ def _classify_single_table(title_text: str, raw_df: pd.DataFrame, calc_df: pd.Da
             ),
         }
 
-    gem = classify_with_gemini_fallback(calc_df)
-    return {
-        "categories": gem["categories"],
-        "confidence": gem.get("confidence") or ml_out["confidence"],
-        "decided_by": "gemini_fallback",
-        "reason": gem["reason"],
-    }
+    try:
+        gem = classify_with_gemini_fallback(calc_df)
+        return {
+            "categories": gem["categories"],
+            "confidence": gem.get("confidence") or ml_out["confidence"],
+            "decided_by": "gemini_fallback",
+            "reason": gem["reason"],
+        }
+    except Exception as err:
+        return {
+            "categories": ml_out["category"] or "Unknown",
+            "confidence": ml_out["confidence"],
+            "decided_by": "trained_model_fallback",
+            "reason": f"ML model predicted '{ml_out['category']}' ({ml_out['confidence']:.0%}); Gemini fallback unavailable ({type(err).__name__}).",
+        }
 
 
 def process_uploaded_bytes(filename: str, content: bytes) -> dict:
@@ -107,6 +115,8 @@ def process_uploaded_bytes(filename: str, content: bytes) -> dict:
                                 "df": struct_df,
                                 "calc_df": struct_df,
                                 "was_unpivoted": False,
+                                "extracted_by_gemini": True,
+                                "gemini_clf_sample_rows": len(struct_df),
                                 "classification": clf,
                             }],
                             "classification": clf,
@@ -138,12 +148,19 @@ def process_uploaded_bytes(filename: str, content: bytes) -> dict:
             if was_unpivoted:
                 note_title = f"{note_title} · Unpivoted monthly columns into {len(calc_df)} rows".strip(" ·")
 
+            gem_sample_n = (
+                (20 if list(calc_df.columns) == ["document_text"] else 5)
+                if t_clf.get("decided_by") == "gemini_fallback"
+                else 0
+            )
             cleaned_tables.append({
                 "index": idx + 1,
                 "title": note_title,
                 "df": calc_df if was_unpivoted else safe_df,
                 "calc_df": calc_df,
                 "was_unpivoted": was_unpivoted,
+                "extracted_by_gemini": False,
+                "gemini_clf_sample_rows": gem_sample_n,
                 "classification": t_clf,
             })
 

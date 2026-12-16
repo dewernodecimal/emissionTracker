@@ -24,25 +24,30 @@ def _serialize_emission_row(r, include_payload: bool = False) -> dict:
     std_unit = _clean_val(r["standard_unit"]) or ""
     fac_unit = _clean_val(r.get("factor_unit")) or std_unit
     scope_cat = int(r["detected_category"]) if pd.notna(r["detected_category"]) else None
+    default_formula = f"{std_val:g} {std_unit} × {fac_val:.6f} kg/{fac_unit} = {co2_kg:,.4f} kg CO2e"
+    stored_formula = _clean_val(r.get("calculation_formula")) or default_formula
+    sent_gem = bool(r["sent_to_gemini"]) if pd.notna(r.get("sent_to_gemini")) and r.get("sent_to_gemini") is not None else False
     item = {
         "activity_id": int(r["activity_id"]),
         "batch_id": int(r["batch_id"]),
         "scope_category": scope_cat,
         "detected_category": scope_cat,
         "activity_type": _clean_val(r["activity_type"]),
+        "math_column": _clean_val(r.get("math_column")) or "—",
         "standard_value": std_val,
         "standard_unit": std_unit,
         "factor_id": int(r["factor_id"]),
         "co2e_factor": fac_val,
         "factor_unit": fac_unit,
+        "calculation_formula": stored_formula,
         "total_co2e_kg": co2_kg,
         "total_co2e_tonnes": float(r["total_co2e_tonnes"]),
+        "sent_to_gemini": sent_gem,
         "date_occurred": str(r["date_occurred"]) if pd.notna(r["date_occurred"]) else None,
         "department": _clean_val(r["department"]),
         "employee_or_entity": _clean_val(r["employee_or_entity"]),
     }
     if include_payload:
-        item["calculation_formula"] = f"{std_val:,.4f} {std_unit} x {fac_val:.6f} kg/{fac_unit} = {co2_kg:,.4f} kg CO2e"
         item["raw_payload"] = r["raw_payload"] if isinstance(r["raw_payload"], dict) else None
     return item
 

@@ -7,7 +7,7 @@ Can be executed standalone (`python -m app.init_db`) or called automatically at 
 3. Seeds all 3 official data sources, 66 Scope 3 emission factors, and the initial Admin account.
 """
 from decimal import Decimal
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.database import ensure_database_exists, get_engine, get_session_factory
 from app.models import Base, DataSource, EmissionFactor, User
@@ -103,6 +103,12 @@ def init_database(force: bool = False):
 
     # Create all 9 tables, constraints, and indexes directly from SQLAlchemy ORM models
     Base.metadata.create_all(bind=engine)
+
+    # Non-destructive column sync for existing PostgreSQL installations
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS math_column TEXT;"))
+        conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS calculation_formula TEXT;"))
+        conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS sent_to_gemini BOOLEAN NOT NULL DEFAULT FALSE;"))
 
     SessionLocal = get_session_factory()
     with SessionLocal() as session:

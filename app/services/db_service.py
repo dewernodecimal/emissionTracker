@@ -116,6 +116,7 @@ def fetch_activities_and_emissions(user_email: str = None, is_admin: bool = True
                     """
                     SELECT sa.activity_id, sa.batch_id, sa.detected_category,
                            sa.activity_type, sa.standard_value, sa.standard_unit,
+                           sa.math_column, sa.calculation_formula, sa.sent_to_gemini,
                            sa.date_occurred, sa.department, sa.employee_or_entity,
                            sa.confidence_score, sa.status, sa.raw_payload,
                            ce.factor_id, ef.co2e_factor, ef.unit AS factor_unit,
@@ -134,6 +135,7 @@ def fetch_activities_and_emissions(user_email: str = None, is_admin: bool = True
                     """
                     SELECT sa.activity_id, sa.batch_id, sa.detected_category,
                            sa.activity_type, sa.standard_value, sa.standard_unit,
+                           sa.math_column, sa.calculation_formula, sa.sent_to_gemini,
                            sa.date_occurred, sa.department, sa.employee_or_entity,
                            sa.confidence_score, sa.status, sa.raw_payload,
                            ce.factor_id, ef.co2e_factor, ef.unit AS factor_unit,
@@ -162,6 +164,7 @@ def fetch_review_items(user_email: str = None, is_admin: bool = True) -> pd.Data
                     """
                     SELECT sa.activity_id, sa.batch_id, ub.filename, sa.detected_category,
                            sa.activity_type, sa.standard_value, sa.standard_unit,
+                           sa.math_column, sa.calculation_formula, sa.sent_to_gemini,
                            sa.review_reason, sa.date_occurred, sa.department,
                            sa.employee_or_entity, sa.raw_payload
                     FROM standardized_activities sa
@@ -176,6 +179,7 @@ def fetch_review_items(user_email: str = None, is_admin: bool = True) -> pd.Data
                     """
                     SELECT sa.activity_id, sa.batch_id, ub.filename, sa.detected_category,
                            sa.activity_type, sa.standard_value, sa.standard_unit,
+                           sa.math_column, sa.calculation_formula, sa.sent_to_gemini,
                            sa.review_reason, sa.date_occurred, sa.department,
                            sa.employee_or_entity, sa.raw_payload
                     FROM standardized_activities sa

@@ -83,9 +83,12 @@ def get_batch_activities(
             query = """
                 SELECT sa.activity_id, sa.detected_category, sa.status, sa.activity_type,
                        sa.standard_value, sa.standard_unit, sa.review_reason,
-                       ce.factor_id, ce.total_co2e_kg
+                       ce.factor_id, ce.total_co2e_kg,
+                       sa.math_column, sa.calculation_formula, sa.sent_to_gemini,
+                       ef.co2e_factor, ef.unit
                 FROM standardized_activities sa
                 LEFT JOIN calculated_emissions ce ON sa.activity_id = ce.activity_id
+                LEFT JOIN emission_factors ef ON ce.factor_id = ef.factor_id
                 WHERE sa.batch_id = %s
             """
             params = [batch_id]
@@ -107,6 +110,11 @@ def get_batch_activities(
                 "review_reason": r[6],
                 "factor_id": r[7],
                 "total_co2e_kg": float(r[8]) if r[8] is not None else None,
+                "math_column": r[9] or "—",
+                "calculation_formula": r[10],
+                "sent_to_gemini": bool(r[11]) if r[11] is not None else False,
+                "co2e_factor": float(r[12]) if r[12] is not None else None,
+                "factor_unit": r[13],
             }
             for r in rows
         ]

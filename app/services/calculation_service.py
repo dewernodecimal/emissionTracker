@@ -11,8 +11,9 @@ import json
 import re
 import pandas as pd
 from app.database import get_connection
+from app.services.classifier_service import resolve_unmapped_rows_with_gemini
 from app.services.column_mapper import map_columns
-from app.services.unit_converter import clean_and_convert_unit, clean_date
+from app.services.unit_converter import convert_unit_with_meta, clean_date
 
 CATEGORY_TO_SCOPE = {"Waste": 5, "Travel": 6, "Commute": 7}
 DISTANCE_UNITS = {"km", "passenger-km"}
@@ -75,13 +76,31 @@ def normalize_activity_key(
     t_low = str(raw_type or "").strip().lower()
     s_low = str(raw_subtype or "").strip().lower()
     combined = f"{t_low} {s_low}".strip()
-    col_low = str(mapped_type_col or "").strip().lower()
+    col_low = str(mapped_type_col or "").strip().lower().replace("_", " ")
 
-    if not combined and col_low not in {"airline", "carrier", "flight no", "flight number", "outbound flight"}:
+    if not combined and col_low not in {
+        "airline", "airline code", "carrier", "carrier cd", "flight no", "flight number", "outbound flight",
+        "cab", "cab regn", "cab reg", "cab no", "cab number", "trip kind",
+        "shuttle no", "route name", "route",
+        "wet input kg", "garbage lifted (tons)", "total (kg)",
+    }:
         return None, "Missing activity type / mode"
 
     # ── Category 5: Waste Generated in Operations ──
     if category == "Waste":
+        is_numeric_garbage_col = (
+            not combined
+            or all(re.fullmatch(r"[+-]?\d+(?:\.\d+)?", tok) for tok in combined.split())
+        )
+        if is_numeric_garbage_col:
+            if "wet input" in col_low or "garden trimmings" in col_low or "compost" in col_low:
+                return "compost_food", None
+            if "garbage" in col_low or "landfill" in col_low:
+                return "landfill_mixed", None
+            if col_low == "total (kg)" and row_dict and any(
+                "cbwtf" in k.lower() or "yellow bag" in k.lower() for k in row_dict
+            ):
+                return "incineration", None
         if any(k in combined for k in ("anaerobic", "biogas", "digester", "digestion")):
             return "anaerobic_digestion_food", None
         if any(k in combined for k in ("compost", "vermicompost", "windrow", "biobin")):
@@ -90,25 +109,25 @@ def normalize_activity_key(
             if "mixed" in combined and "food" not in combined:
                 return "compost_mixed_organics", None
             return "compost_food", None
-        if any(k in combined for k in ("inciner", "autoclave", "energy recovery", "burn", "combust", "co-processing", "co processing")):
+        if any(k in combined for k in ("inciner", "autoclave", "energy recovery", "burn", "combust", "co-processing", "co processing", "cbwtf", "biomedical", "bio-medical")):
             if any(p in combined for p in ("plastic", "hdpe", "ldpe", "pet", "pvc", "poly")):
                 return "incineration_plastics", None
             return "incineration", None
-        if any(k in combined for k in ("recycl", "shred", "pulp", "mrf", "reprocess")):
+        if any(k in combined for k in ("recycl", "shred", "pulp", "mrf", "reprocess", "scrap", "epr", "tetrapak", "cullet", "itew")):
             if any(c in combined for c in ("cardboard", "carton", "corrugated")):
                 return "recycling_cardboard", None
-            if any(p in combined for p in ("paper", "newspaper", "magazine", "office paper")):
+            if any(p in combined for p in ("paper", "newspaper", "magazine", "office paper", "tetrapak")):
                 return "recycling_paper", None
-            if any(p in combined for p in ("plastic", "hdpe", "pet", "pp", "packaging plastic")):
+            if any(p in combined for p in ("plastic", "hdpe", "pet", "pp", "ldpe", "pvc", "packaging plastic")):
                 return "recycling_plastics", None
-            if any(m in combined for m in ("metal", "aluminum", "aluminium", "steel", "copper", "can", "scrap")):
+            if any(m in combined for m in ("metal", "aluminum", "aluminium", "steel", "copper", "can", "iron", "brass", "ms scrap")):
                 return "recycling_metals", None
             if "glass" in combined:
                 return "recycling_glass", None
-            if any(e in combined for e in ("e-waste", "ewaste", "electronic", "device", "monitor", "cpu", "computer", "laptop", "weee")):
+            if any(e in combined for e in ("e-waste", "ewaste", "electronic", "device", "monitor", "cpu", "computer", "laptop", "printer", "weee", "itew")):
                 return "recycling_ewaste", None
             return "recycling_mixed", None
-        if any(k in combined for k in ("landfill", "tsdf", "dump", "municipal landfill", "black bag", "disposed")):
+        if any(k in combined for k in ("landfill", "tsdf", "dump", "municipal landfill", "black bag", "disposed", "c&d", "debris", "sludge")):
             if "no recovery" in combined or "without lfg" in combined:
                 return "warm_landfill_msw_no_recovery", None
             if "flaring" in combined or "flare" in combined:
@@ -127,9 +146,40 @@ def normalize_activity_key(
                 return "landfill_plastics", None
             if any(e in combined for e in ("e-waste", "ewaste", "electronic", "device", "monitor", "cpu", "weee")):
                 return "landfill_ewaste", None
-            if any(c in combined for c in ("concrete", "brick", "drywall", "asphalt", "construction", "inert")):
+            if any(c in combined for c in ("concrete", "brick", "drywall", "asphalt", "construction", "inert", "rubble", "debris")):
                 return "landfill_construction", None
             return "landfill_mixed", None
+
+        # Stream/facility defaults when disposal method is omitted or uses a local facility label (e.g. 'Ward processing unit', Dry Waste Centre)
+        if not s_low or any(w in s_low for w in ("ward processing", "processing unit", "na", "n/a")):
+            if any(k in t_low for k in ("kitchen", "food", "organic", "wet")):
+                return "compost_food", None
+            if any(k in t_low for k in ("garden", "yard", "cuttings", "leaves", "grass")):
+                return "compost_yard", None
+            if any(c in t_low for c in ("cardboard", "carton", "corrugated")):
+                return "recycling_cardboard", None
+            if any(p in t_low for p in ("paper", "newspaper", "magazine")):
+                return "recycling_paper", None
+            if any(p in t_low for p in ("hdpe", "ldpe", "pet", "pp", "pvc", "plastic", "tetrapak")):
+                return "recycling_plastics", None
+            if any(m in t_low for m in ("metal", "aluminum", "aluminium", "steel", "copper", "scrap")):
+                return "recycling_metals", None
+            if "glass" in t_low:
+                return "recycling_glass", None
+            if any(e in t_low for e in ("e-waste", "ewaste", "printer", "laptop", "desktop", "monitor", "server", "it ")):
+                return "recycling_ewaste", None
+            if any(k in t_low for k in ("dry garbage", "dry waste", "textile", "clothing")):
+                return "recycling_mixed", None
+            if any(k in t_low for k in ("sanitary", "biomedical", "bio-medical", "medical")):
+                return "incineration", None
+            if any(k in t_low for k in ("mixed garbage", "msw", "general", "municipal")):
+                return "landfill_mixed", None
+        if any(e in t_low for e in ("printer", "networking", "personal computer", "laptop", "desktop", "server")) or "itew" in combined:
+            return "recycling_ewaste", None
+        if any(w in t_low for w in ("wooden pallet", "wood pallet")):
+            return "warm_landfill_wood", None
+        if "ms scrap" in t_low:
+            return "recycling_metals", None
         return None, f"No matching waste disposal factor for '{combined or 'unspecified'}'"
 
     # ── Category 6: Business Travel ──
@@ -137,7 +187,7 @@ def normalize_activity_key(
         if std_unit == "room-night" or any(k in combined for k in ("hotel", "lodging", "accommodation", "room night")):
             return _resolve_hotel_key(row_dict), None
 
-        is_ground_mode = t_low in {"taxi", "cab", "uber", "ola", "car", "rental car", "train", "rail", "bus", "coach"}
+        is_ground_mode = t_low in {"taxi", "cab", "uber", "ola", "car", "rental car", "train", "rail", "bus", "coach", "auto", "bike", "own bike"}
         is_flight = not is_ground_mode and (
             any(k in combined for k in (
                 "flight", "air travel", "airline", "air india", "vimaan", "hawai", "aeroplane", "airplane",
@@ -146,11 +196,11 @@ def normalize_activity_key(
             ))
             or bool(re.search(r"\bair\b", combined))
             or bool(re.search(r"\b[a-z0-9]{2}\s*-\s*\d{2,4}\b", t_low))
-            or col_low in {"airline", "carrier", "flight no", "flight number", "outbound flight"}
+            or col_low in {"airline", "airline code", "carrier", "carrier cd", "flight no", "flight number", "outbound flight"}
         )
         if is_flight:
             dist = std_val or 0.0
-            if "business class" in combined:
+            if "business class" in combined or s_low in {"j", "c", "business"}:
                 return ("flight_short_business", None) if dist < 3700 else ("flight_long_business", None)
             # EPA Hub 2025 Table 10 thresholds: <300 mi (483 km), 300-2300 mi (483-3700 km), >=2300 mi (3700 km)
             if dist < 483:
@@ -166,11 +216,15 @@ def normalize_activity_key(
 
         if any(k in combined for k in ("cab", "taxi", "uber", "ola")):
             return "taxi", None
-        if any(k in combined for k in ("bus", "coach")):
+        if "auto" in combined:
+            return "auto_rickshaw", None
+        if any(k in combined for k in ("own bike", "two-wheeler", "two wheeler", "2-wheeler", "scooter", "motorcycle", "motorbike")):
+            return "two_wheeler", None
+        if any(k in combined for k in ("bus", "coach", "seater", "sleeper", "volvo")) or col_low == "seat type":
             return "travel_bus_coach", None
-        if any(k in combined for k in ("suv", "pickup", "light truck", "minivan")):
+        if any(k in combined for k in ("suv", "pickup", "light truck", "minivan", "innova")):
             return "light_duty_truck_suv", None
-        if any(k in combined for k in ("car", "rental", "sedan")):
+        if any(k in combined for k in ("car", "rental", "sedan", "hatchback", "dzire", "etios", "swift", "own car")):
             return "rental_car", None
 
         return None, f"No matching travel factor for '{raw_type or raw_subtype}'"
@@ -183,13 +237,13 @@ def normalize_activity_key(
             return "bike", None
         if any(k in combined for k in ("tram", "light rail")):
             return "light_rail_tram", None
-        if any(k in combined for k in ("local train", "suburban", "commuter rail")):
+        if any(k in combined for k in ("train", "local train", "suburban", "commuter rail")):
             return "commuter_rail", None
         if any(k in combined for k in ("metro", "subway", "underground", "tube")):
             return "metro", None
-        if any(k in combined for k in ("bus", "shuttle", "bmtc", "best", "dtc")):
+        if any(k in combined for k in ("bus", "shuttle", "bmtc", "best", "dtc")) or col_low in {"shuttle no", "route name", "route"}:
             return "bus", None
-        if any(k in combined for k in ("2-wheeler", "2 wheeler", "two wheeler", "motorcycle", "motorbike", "scooter", "moped")):
+        if any(k in combined for k in ("2-wheeler", "2 wheeler", "two-wheeler", "two wheeler", "motorcycle", "motorbike", "scooter", "moped")):
             return "two_wheeler", None
         if any(k in combined for k in ("auto", "rickshaw")):
             return "auto_rickshaw", None
@@ -207,7 +261,14 @@ def normalize_activity_key(
             return "car_diesel", None
         if any(k in combined for k in ("petrol", "gasoline")):
             return "car_petrol", None
-        if any(k in combined for k in ("car", "hatchback", "sedan", "carpool")):
+        if col_low == "opted for company transport":
+            if t_low == "yes":
+                return "bus", None
+            if t_low == "no":
+                return "bike", None
+        if any(k in combined for k in ("car", "cab", "taxi", "hatchback", "sedan", "carpool", "pickup", "drop")) or col_low in {
+            "cab", "cab regn", "cab reg", "cab no", "cab number", "trip kind"
+        }:
             return "car_unknown", None
 
         return None, f"No matching commute factor for '{raw_type or raw_subtype}'"
@@ -218,7 +279,12 @@ def normalize_activity_key(
 def _load_factor_master(conn) -> dict:
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT factor_id, scope_category, activity_type, unit, co2e_factor FROM emission_factors;"
+            """
+            SELECT ef.factor_id, ef.scope_category, ef.activity_type, ef.unit,
+                   ef.co2e_factor, ds.source_name, ds.version_year
+            FROM emission_factors ef
+            JOIN data_sources ds ON ef.source_id = ds.id;
+            """
         )
         rows = cur.fetchall()
     return {
@@ -227,6 +293,8 @@ def _load_factor_master(conn) -> dict:
             "scope_category": int(r[1]),
             "unit": str(r[3]),
             "co2e_factor": float(r[4]),
+            "source_name": str(r[5]),
+            "version_year": int(r[6]) if r[6] is not None else None,
         }
         for r in rows
     }
@@ -269,8 +337,12 @@ def _insert_single_activity(
     dept: str | None,
     emp: str | None,
     payload_dict: dict,
-) -> tuple[bool, float]:
-    """Insert one standardized_activity + calculated_emission (or route to Review List)."""
+    math_column: str | None = None,
+    pre_formula_note: str | None = None,
+    sent_to_gemini: bool = False,
+    original_unit: str | None = None,
+) -> tuple[bool, float, dict]:
+    """Insert one standardized_activity + calculated_emission (or route to Review List) and return audit row."""
     factor_info = factor_master.get(norm_key) if norm_key else None
     review_reason = None
 
@@ -284,13 +356,33 @@ def _insert_single_activity(
     status = "calculated" if review_reason is None else "needs_review"
     act_type_to_save = norm_key or (fallback_label or "unmapped_activity")
 
+    co2_kg = None
+    co2_tonnes = None
+    factor_display = "— (Not Calculated)"
+    if status == "calculated" and factor_info is not None and std_val is not None:
+        co2_kg = round(std_val * factor_info["co2e_factor"], 4)
+        co2_tonnes = round(co2_kg / 1000.0, 6)
+        fac_val = factor_info["co2e_factor"]
+        fac_unit = factor_info["unit"]
+        src_lbl = factor_info.get("source_name", "")
+        yr_lbl = factor_info.get("version_year")
+        src_tag = f" [{src_lbl} {yr_lbl}]" if src_lbl and yr_lbl else (f" [{src_lbl}]" if src_lbl else "")
+        factor_display = f"#{factor_info['factor_id']} · {norm_key} ({fac_val:.6f} kg/{fac_unit}){src_tag}"
+        if pre_formula_note:
+            calc_formula = f"{pre_formula_note} -> {std_val:g} {std_unit} × {fac_val:.6f} kg/{fac_unit} = {co2_kg:,.4f} kg CO2e"
+        else:
+            calc_formula = f"{std_val:g} {std_unit} × {fac_val:.6f} kg/{fac_unit} = {co2_kg:,.4f} kg CO2e"
+    else:
+        calc_formula = f"Not calculated — {review_reason}"
+
     cur.execute(
         """
         INSERT INTO standardized_activities
             (batch_id, detected_category, confidence_score, status, activity_type,
              date_occurred, department, employee_or_entity, raw_payload,
-             standard_value, standard_unit, review_reason)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s)
+             standard_value, standard_unit, math_column, calculation_formula,
+             sent_to_gemini, review_reason)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s)
         RETURNING activity_id;
         """,
         (
@@ -305,14 +397,36 @@ def _insert_single_activity(
             json.dumps(payload_dict),
             std_val,
             std_unit,
+            math_column,
+            calc_formula,
+            bool(sent_to_gemini),
             review_reason,
         ),
     )
     activity_id = cur.fetchone()[0]
 
-    if status == "calculated" and factor_info is not None and std_val is not None:
-        co2_kg = round(std_val * factor_info["co2e_factor"], 4)
-        co2_tonnes = round(co2_kg / 1000.0, 6)
+    record_summary = {
+        "activity_id": int(activity_id),
+        "status": status,
+        "scope_category": factor_info["scope_category"] if factor_info else scope_num,
+        "activity_type": act_type_to_save,
+        "raw_activity": fallback_label or act_type_to_save,
+        "employee_or_entity": emp,
+        "math_column": math_column or "—",
+        "original_unit": original_unit or std_unit or "—",
+        "standard_value": float(std_val) if std_val is not None else None,
+        "standard_unit": std_unit,
+        "factor_id": factor_info["factor_id"] if (status == "calculated" and factor_info) else None,
+        "co2e_factor": factor_info["co2e_factor"] if (status == "calculated" and factor_info) else None,
+        "factor_unit": factor_info["unit"] if (status == "calculated" and factor_info) else None,
+        "factor_used": factor_display,
+        "calculation_formula": calc_formula,
+        "total_co2e_kg": float(co2_kg) if co2_kg is not None else None,
+        "sent_to_gemini": bool(sent_to_gemini),
+        "review_reason": review_reason,
+    }
+
+    if status == "calculated" and factor_info is not None and co2_kg is not None:
         cur.execute(
             """
             INSERT INTO calculated_emissions
@@ -321,8 +435,56 @@ def _insert_single_activity(
             """,
             (activity_id, factor_info["factor_id"], co2_kg, co2_tonnes),
         )
-        return True, co2_kg
-    return False, 0.0
+        return True, co2_kg, record_summary
+    return False, 0.0, record_summary
+
+
+def _describe_math_basis(
+    mapping: dict,
+    header_unit_hint: str,
+    is_one_way: bool,
+    category: str,
+    mapped_by: str = "fuzzy_match",
+) -> dict:
+    """Summarize exactly which spreadsheet columns drive the emissions calculation."""
+    val_col = mapping.get("activity_value")
+    nights_col = mapping.get("hotel_nights")
+    days_col = mapping.get("days_per_week")
+    type_col = mapping.get("activity_type")
+    sub_col = mapping.get("subtype_or_disposal")
+    unit_col = mapping.get("unit")
+
+    math_parts = []
+    if val_col:
+        part = f"{val_col} (×2 round-trip)" if (is_one_way and "Commute" in str(category)) else val_col
+        if days_col and "Commute" in str(category):
+            part = f"{part} × {days_col}"
+        math_parts.append(part)
+    if nights_col:
+        math_parts.append(f"{nights_col} (hotel room-nights)")
+
+    act_parts = [c for c in (type_col, sub_col) if c]
+    if unit_col:
+        unit_basis = f"Column '{unit_col}'"
+    elif header_unit_hint:
+        unit_basis = f"Header unit '{header_unit_hint}' (from '{val_col}')"
+    elif nights_col and not val_col:
+        unit_basis = "room-night (lodging nights)"
+    else:
+        unit_basis = "Inline value unit / category base unit"
+
+    return {
+        "math_columns_summary": " + ".join(math_parts) if math_parts else "No numeric quantity column detected",
+        "activity_columns_summary": " + ".join(act_parts) if act_parts else (val_col or "None"),
+        "unit_source_summary": unit_basis,
+        "mapped_by": mapped_by,
+        "quantity_column": val_col,
+        "hotel_nights_column": nights_col,
+        "days_per_week_column": days_col,
+        "activity_type_column": type_col,
+        "subtype_column": sub_col,
+        "unit_column": unit_col,
+    }
 
 
 def _process_single_dataframe(
@@ -332,21 +494,41 @@ def _process_single_dataframe(
     df: pd.DataFrame,
     detected_category: str,
     confidence_score: float,
+    extracted_by_gemini: bool = False,
+    gemini_clf_sample_rows: int = 0,
 ) -> dict:
     primary_cat = detected_category.split(",")[0].strip() if detected_category else "Unknown"
     col_map_info = map_columns(df, primary_cat)
     mapping = col_map_info["mapping"]
     header_unit_hint = col_map_info["header_unit_hint"]
     is_one_way = col_map_info["is_one_way_distance"]
+    math_basis = _describe_math_basis(
+        mapping, header_unit_hint, is_one_way, detected_category, col_map_info["mapped_by"]
+    )
 
-    calc_rows = 0
-    rev_rows = 0
-    co2_sum = 0.0
+    # First pass: stage parsed rows and identify any valid-quantity rows needing Gemini activity resolution
+    staged_rows = []
+    unmapped_for_gemini = []
+
+    valid_keys_by_cat = {"Waste": [], "Travel": [], "Commute": []}
+    sc_to_cat = {5: "Waste", 6: "Travel", 7: "Commute"}
+    for k_name, f_meta in factor_master.items():
+        c_lbl = sc_to_cat.get(f_meta["scope_category"])
+        if c_lbl:
+            valid_keys_by_cat[c_lbl].append(f"{k_name} ({f_meta['unit']})")
+    raw_valid_keys = {
+        c_lbl: [k for k, m in factor_master.items() if sc_to_cat.get(m["scope_category"]) == c_lbl]
+        for c_lbl in ("Waste", "Travel", "Commute")
+    }
 
     for _, row in df.iterrows():
         row_dict = {str(k): ("" if pd.isna(v) else str(v)) for k, v in row.to_dict().items()}
         if not any(v.strip() for v in row_dict.values()):
             continue
+
+        # Record-level Gemini flag: True when the row itself was extracted from narrative prose by Gemini
+        # or when this specific row required Gemini fallback to resolve an unrecognized activity description.
+        base_gemini_used = bool(extracted_by_gemini)
 
         raw_type = row_dict.get(mapping["activity_type"], "") if mapping["activity_type"] else ""
         raw_sub = row_dict.get(mapping["subtype_or_disposal"], "") if mapping["subtype_or_disposal"] else ""
@@ -370,31 +552,59 @@ def _process_single_dataframe(
             )
         )
 
-        # Case 1: Pure hotel_stay row -> read directly from hotel_nights (or activity_value if nights were there)
         if is_pure_hotel_row:
-            nights_input = raw_nights if str(raw_nights).strip() else raw_val
-            std_val, std_unit, unit_err = clean_and_convert_unit(
+            use_nights_col = bool(str(raw_nights).strip())
+            nights_input = raw_nights if use_nights_col else raw_val
+            hotel_math_col = (mapping["hotel_nights"] if use_nights_col else mapping["activity_value"]) or "Hotel Nights"
+            std_val, std_unit, orig_unit, unit_err = convert_unit_with_meta(
                 nights_input, "room-night", "room-night", "Travel"
             )
             hotel_key = _resolve_hotel_key(row_dict)
-            ok, kg = _insert_single_activity(
-                cur, factor_master, batch_id, 6, confidence_score,
-                hotel_key, hotel_key, std_val, std_unit, unit_err, None,
-                iso_date, raw_dept, raw_emp, row_dict,
-            )
-            if ok:
-                calc_rows += 1
-                co2_sum += kg
-            else:
-                rev_rows += 1
+            staged_rows.append({
+                "kind": "pure_hotel",
+                "scope_num": 6,
+                "norm_key": hotel_key,
+                "fallback_label": raw_type.strip() or hotel_key,
+                "std_val": std_val,
+                "std_unit": std_unit,
+                "orig_unit": orig_unit,
+                "unit_err": unit_err,
+                "key_err": None,
+                "iso_date": iso_date,
+                "dept": raw_dept,
+                "emp": raw_emp,
+                "payload": row_dict,
+                "math_col": hotel_math_col,
+                "pre_note": None,
+                "sent_to_gemini": base_gemini_used,
+            })
             continue
 
-        # Case 2: Standard Waste / Travel transport / Commute row
-        std_val, std_unit, unit_err = clean_and_convert_unit(
+        std_val, std_unit, orig_unit, unit_err = convert_unit_with_meta(
             raw_val, raw_unit, header_unit_hint, row_cat
         )
 
-        # Apply Commute Survey multipliers: one_way_km x 2 (round-trip) x days_per_week
+        val_col_name = mapping["activity_value"] or "Unmapped Quantity Column"
+        math_col_used = val_col_name
+        pre_note = None
+
+        # Detect unit conversion or slab midpoint note (e.g. "100 miles" or "15-20 km")
+        if std_val is not None and unit_err is None:
+            raw_val_clean = str(raw_val).strip()
+            raw_num_m = re.search(r"([+-]?\d[\d,]*(?:\.\d+)?)", raw_val_clean)
+            if raw_num_m:
+                try:
+                    orig_num = float(raw_num_m.group(1).replace(",", ""))
+                    if abs(orig_num - std_val) > 1e-3:
+                        if re.search(r"[A-Za-z]", raw_val_clean) or re.search(r"\d\s*[-–]\s*\d", raw_val_clean):
+                            u_suffix = "" if re.search(r"[A-Za-z]", raw_val_clean) else f" {(str(raw_unit).strip() or header_unit_hint or '').strip()}"
+                            pre_note = f"{raw_val_clean}{u_suffix}".strip()
+                        else:
+                            u_txt = (str(raw_unit).strip() or header_unit_hint or "").strip()
+                            pre_note = f"{orig_num:g} {u_txt}".strip()
+                except ValueError:
+                    pass
+
         payload_out = dict(row_dict)
         if row_cat == "Commute" and std_val is not None and unit_err is None:
             base_km = std_val
@@ -404,48 +614,140 @@ def _process_single_dataframe(
                 mult *= days_num
             if mult != 1.0:
                 std_val = round(base_km * mult, 4)
-                parts_note = [f"{base_km} km"]
+                parts_note = [f"{pre_note} ({base_km:g} km)" if pre_note else f"{base_km:g} km"]
+                col_parts = [val_col_name]
                 if is_one_way:
-                    parts_note.append("x 2 (round-trip)")
+                    parts_note.append("× 2 round-trip")
+                    col_parts[0] = f"{val_col_name} (×2)"
                 if days_num is not None:
-                    parts_note.append(f"x {days_num:g} days")
-                payload_out["_commute_normalization"] = f"{' '.join(parts_note)} = {std_val} km"
+                    parts_note.append(f"× {days_num:g} days")
+                    if mapping["days_per_week"]:
+                        col_parts.append(mapping["days_per_week"])
+                math_col_used = " × ".join(col_parts)
+                pre_note = " ".join(parts_note)
+                payload_out["_commute_normalization"] = f"{pre_note} = {std_val} km"
 
         norm_key, key_err = normalize_activity_key(
-            row_cat, raw_type, raw_sub, std_val, std_unit, mapping.get("activity_type") or "", row_dict
+            row_cat, raw_type, raw_sub, std_val, std_unit,
+            mapping.get("activity_type") or mapping.get("activity_value") or "",
+            row_dict,
         )
 
-        # Special subcase: Travel sheet with flight numbers AND Hotel Nights, but NO flight distance column (e.g. test_07.docx)
         has_companion_nights = (
             row_cat == "Travel"
             and mapping["hotel_nights"] is not None
             and _parse_positive_number(raw_nights) is not None
         )
 
-        if mapping["activity_value"] is not None or not has_companion_nights:
-            ok, kg = _insert_single_activity(
-                cur, factor_master, batch_id, scope_num, confidence_score,
-                norm_key, (raw_type.strip() or raw_sub.strip()),
-                std_val, std_unit, unit_err, key_err,
-                iso_date, raw_dept, raw_emp, payload_out,
+        combined_desc = f"{raw_type} {raw_sub}".strip()
+        stage_idx = len(staged_rows)
+        needs_row_gemini = (
+            norm_key is None
+            and std_val is not None
+            and unit_err is None
+            and row_cat in ("Waste", "Travel", "Commute")
+            and bool(re.search(r"[A-Za-z]{2,}", combined_desc))
+        )
+        if needs_row_gemini:
+            unmapped_for_gemini.append({
+                "idx": stage_idx,
+                "category": row_cat,
+                "activity_text": combined_desc,
+                "unit": std_unit,
+            })
+
+        staged_rows.append({
+            "kind": "standard",
+            "row_cat": row_cat,
+            "scope_num": scope_num,
+            "norm_key": norm_key,
+            "fallback_label": (raw_type.strip() or raw_sub.strip()),
+            "std_val": std_val,
+            "std_unit": std_unit,
+            "orig_unit": orig_unit,
+            "unit_err": unit_err,
+            "key_err": key_err,
+            "iso_date": iso_date,
+            "dept": raw_dept,
+            "emp": raw_emp,
+            "payload": payload_out,
+            "raw_row_dict": row_dict,
+            "math_col": math_col_used,
+            "pre_note": pre_note,
+            "sent_to_gemini": base_gemini_used or needs_row_gemini,
+            "emit_primary": (mapping["activity_value"] is not None or not has_companion_nights),
+            "companion_nights": _parse_positive_number(raw_nights) if has_companion_nights else None,
+            "hotel_nights_col": mapping["hotel_nights"],
+        })
+
+    # Batched Row-Level Gemini Fallback for ambiguous activity descriptions
+    if unmapped_for_gemini:
+        resolved_map = resolve_unmapped_rows_with_gemini(unmapped_for_gemini, raw_valid_keys)
+        for s_idx, matched_key in resolved_map.items():
+            if matched_key and 0 <= s_idx < len(staged_rows):
+                f_info = factor_master.get(matched_key)
+                s_item = staged_rows[s_idx]
+                if f_info and _units_compatible(s_item["std_unit"], f_info["unit"]):
+                    s_item["norm_key"] = matched_key
+                    s_item["key_err"] = None
+
+    calc_rows = 0
+    rev_rows = 0
+    co2_sum = 0.0
+    output_records = []
+    gemini_records_count = 0
+
+    for item in staged_rows:
+        if item["kind"] == "pure_hotel":
+            ok, kg, rec = _insert_single_activity(
+                cur, factor_master, batch_id, 6, confidence_score,
+                item["norm_key"], item["fallback_label"], item["std_val"], item["std_unit"],
+                item["unit_err"], None, item["iso_date"], item["dept"], item["emp"],
+                item["payload"], item["math_col"], item["pre_note"], item["sent_to_gemini"],
+                item.get("orig_unit"),
             )
+            output_records.append(rec)
+            if rec["sent_to_gemini"]:
+                gemini_records_count += 1
+            if ok:
+                calc_rows += 1
+                co2_sum += kg
+            else:
+                rev_rows += 1
+            continue
+
+        if item["emit_primary"]:
+            ok, kg, rec = _insert_single_activity(
+                cur, factor_master, batch_id, item["scope_num"], confidence_score,
+                item["norm_key"], item["fallback_label"], item["std_val"], item["std_unit"],
+                item["unit_err"], item["key_err"], item["iso_date"], item["dept"], item["emp"],
+                item["payload"], item["math_col"], item["pre_note"], item["sent_to_gemini"],
+                item.get("orig_unit"),
+            )
+            output_records.append(rec)
+            if rec["sent_to_gemini"]:
+                gemini_records_count += 1
             if ok:
                 calc_rows += 1
                 co2_sum += kg
             else:
                 rev_rows += 1
 
-        # Companion Hotel Stay on a Flight/Train/Rental trip when hotel_nights > 0
-        if has_companion_nights:
-            nights_num = _parse_positive_number(raw_nights)
-            hotel_payload = dict(row_dict)
+        if item["companion_nights"] is not None:
+            nights_num = item["companion_nights"]
+            hotel_payload = dict(item["raw_row_dict"])
             hotel_payload["_companion_lodging"] = f"{nights_num:g} room-nights extracted from trip row"
-            hotel_key = _resolve_hotel_key(row_dict)
-            ok_h, kg_h = _insert_single_activity(
+            hotel_key = _resolve_hotel_key(item["raw_row_dict"])
+            ok_h, kg_h, rec_h = _insert_single_activity(
                 cur, factor_master, batch_id, 6, confidence_score,
-                hotel_key, hotel_key, round(nights_num, 4), "room-night",
-                None, None, iso_date, raw_dept, raw_emp, hotel_payload,
+                hotel_key, f"{hotel_key} (companion stay)", round(nights_num, 4), "room-night",
+                None, None, item["iso_date"], item["dept"], item["emp"], hotel_payload,
+                item["hotel_nights_col"] or "Hotel Nights", None, item["sent_to_gemini"],
+                "room-night",
             )
+            output_records.append(rec_h)
+            if rec_h["sent_to_gemini"]:
+                gemini_records_count += 1
             if ok_h:
                 calc_rows += 1
                 co2_sum += kg_h
@@ -456,9 +758,12 @@ def _process_single_dataframe(
         "column_mapping": mapping,
         "mapped_by": col_map_info["mapped_by"],
         "header_unit_hint": header_unit_hint,
+        "math_basis": math_basis,
         "calculated_rows": calc_rows,
         "review_rows": rev_rows,
+        "gemini_records_count": gemini_records_count,
         "total_co2e_kg": co2_sum,
+        "records": output_records,
     }
 
 
@@ -467,10 +772,13 @@ def ingest_and_calculate_tables(batch_id: int, tables: list[dict]) -> dict:
     conn = get_connection()
     total_calc = 0
     total_rev = 0
+    total_gemini_records = 0
     total_co2 = 0.0
     first_mapping = {}
+    first_math_basis = {}
     mapped_by = "fuzzy_match"
     table_summaries = []
+    all_records = []
 
     try:
         factor_master = _load_factor_master(conn)
@@ -490,20 +798,27 @@ def ingest_and_calculate_tables(batch_id: int, tables: list[dict]) -> dict:
                     df=calc_df,
                     detected_category=t_clf["categories"],
                     confidence_score=t_clf["confidence"],
+                    extracted_by_gemini=bool(t.get("extracted_by_gemini", False)),
+                    gemini_clf_sample_rows=int(t.get("gemini_clf_sample_rows", 0)),
                 )
                 if not first_mapping:
                     first_mapping = res["column_mapping"]
+                    first_math_basis = res["math_basis"]
                     mapped_by = res["mapped_by"]
                 total_calc += res["calculated_rows"]
                 total_rev += res["review_rows"]
+                total_gemini_records += res["gemini_records_count"]
                 total_co2 += res["total_co2e_kg"]
+                all_records.extend(res["records"])
                 table_summaries.append({
                     "table_index": t["index"],
                     "category": t_clf["categories"],
                     "calculated_rows": res["calculated_rows"],
                     "review_rows": res["review_rows"],
+                    "gemini_records_count": res["gemini_records_count"],
                     "total_co2e_kg": round(res["total_co2e_kg"], 4),
                     "column_mapping": res["column_mapping"],
+                    "math_basis": res["math_basis"],
                 })
         conn.commit()
     finally:
@@ -511,13 +826,16 @@ def ingest_and_calculate_tables(batch_id: int, tables: list[dict]) -> dict:
 
     return {
         "column_mapping": first_mapping,
+        "math_basis": first_math_basis,
         "mapped_by": mapped_by,
         "tables_processed": len(table_summaries),
         "table_summaries": table_summaries,
         "calculated_rows": total_calc,
         "review_rows": total_rev,
+        "gemini_records_count": total_gemini_records,
         "total_co2e_kg": round(total_co2, 4),
         "total_co2e_tonnes": round(total_co2 / 1000.0, 6),
+        "records": all_records,
     }
 
 
@@ -579,6 +897,7 @@ def resolve_review_activity(
 
             co2_kg = round(float(standard_value) * co2_factor, 4)
             co2_tonnes = round(co2_kg / 1000.0, 6)
+            resolved_formula = f"{float(standard_value):g} {unit} × {co2_factor:.6f} kg/{unit} = {co2_kg:,.4f} kg CO2e (Manual Review)"
 
             cur.execute(
                 """
@@ -587,11 +906,12 @@ def resolve_review_activity(
                     activity_type = %s,
                     standard_value = %s,
                     standard_unit = %s,
+                    calculation_formula = %s,
                     status = 'calculated',
                     review_reason = NULL
                 WHERE activity_id = %s;
                 """,
-                (scope_cat, act_type, standard_value, unit, activity_id),
+                (scope_cat, act_type, standard_value, unit, resolved_formula, activity_id),
             )
             cur.execute(
                 """

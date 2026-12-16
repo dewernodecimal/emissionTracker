@@ -182,3 +182,59 @@ Reply ONLY with valid JSON in this exact structure (no markdown fences):
         "reason": str(parsed.get("reason", "Extracted structured activities from narrative document.")),
         "rows": parsed.get("rows") or [],
     }
+
+
+def resolve_unmapped_rows_with_gemini(
+    unmapped_items: list[dict],
+    valid_keys_by_cat: dict[str, list[str]],
+) -> dict[int, str | None]:
+    """Send only ambiguous/unmapped activity rows (with valid numeric values) to Gemini 2.5 Flash
+    to match against official emission_factors.activity_type keys. Never does math.
+    """
+    if not unmapped_items or not GEMINI_API_KEY:
+        return {}
+
+    client = _get_gemini_client()
+    prompt = f"""
+You are mapping ambiguous corporate Scope 3 activity descriptions to official emission factor keys.
+
+Valid emission factor keys by category (plus required unit type):
+{json.dumps(valid_keys_by_cat, indent=2)}
+
+Unmapped records to resolve:
+{json.dumps(unmapped_items[:40], indent=2)}
+
+Rules:
+- For each item's "idx", choose the single best matching factor key from the valid list for its category and unit.
+- Ensure unit compatibility: 'km' or 'passenger-km' only for distance rows, 'kg' only for mass/waste rows, 'room-night' for lodging, 'hour' for homeworking hours.
+- If the description is gibberish (e.g. '???'), missing, or genuinely cannot map to any valid key, set its value to null so it goes to human review.
+- Reply ONLY with valid JSON mapping stringified idx -> factor_key or null, e.g.: {{"0": "recycling_plastics", "1": null}}
+"""
+    for attempt in range(2):
+        try:
+            resp = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt,
+            )
+            raw = (resp.text or "").strip()
+            if raw.startswith("```"):
+                raw = raw.split("```")[1]
+                if raw.startswith("json"):
+                    raw = raw[4:]
+                raw = raw.strip()
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                return {}
+            all_valid = {k for keys in valid_keys_by_cat.values() for k in keys}
+            resolved = {}
+            for k_str, val in parsed.items():
+                try:
+                    idx_int = int(k_str)
+                except ValueError:
+                    continue
+                resolved[idx_int] = str(val) if (val and str(val) in all_valid) else None
+            return resolved
+        except Exception:
+            if attempt == 0:
+                time.sleep(1.5)
+    return {}

@@ -10,6 +10,7 @@ from decimal import Decimal
 from typing import Optional
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
@@ -133,6 +134,11 @@ class StandardizedActivity(Base):
     raw_payload: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     standard_value: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 4), nullable=True)
     standard_unit: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    math_column: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    calculation_formula: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    sent_to_gemini: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     review_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     batch: Mapped["UploadBatch"] = relationship("UploadBatch", back_populates="activities")

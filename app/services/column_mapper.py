@@ -30,55 +30,81 @@ SUMMARY_COL_PATTERN = re.compile(r"^(grand\s+)?total\b|^ytd\b|^annual\b", re.IGN
 
 FIELD_ALIASES = {
     "activity_type": [
-        "mode", "mode of travel", "travel mode", "transport mode", "conveyance mode",
-        "vehicle type", "vehicle", "vehicle category", "commute mode", "transit choice",
-        "waste type", "type of garbage", "garbage type", "waste stream", "material stream",
-        "stream type", "activity type", "activity details", "entry type",
-        "airline", "carrier", "flight no", "flight number", "outbound flight",
+        "mode", "mode of travel", "mode of journey", "mode used", "travel mode",
+        "transport mode", "conveyance mode", "conveyance", "main way of getting to work",
+        "how do you get to office on most days", "mode of travel to office",
+        "vehicle type", "vehicle", "vehicle category", "car category", "commute mode",
+        "transit choice", "seat type", "route name", "route", "shuttle no",
+        "waste type", "type of garbage", "garbage type", "waste stream", "waste fraction",
+        "material stream", "debris type", "description of scrap", "product category",
+        "stream type", "activity type", "activity details", "entry type", "category",
+        "airline", "airline code", "carrier", "carrier cd", "flight no", "flight number",
+        "outbound flight", "train name", "train no", "train number",
+        "cab", "cab regn", "cab reg", "cab no", "cab number", "vehicle no", "vehicle regn",
+        "trip kind", "shuttle route", "opted for company transport",
     ],
     "subtype_or_disposal": [
-        "disposal", "disposal method", "disposal route", "treatment route",
-        "dumping processing yard", "processing yard", "treatment method",
-        "own vehicle fuel", "fuel type", "fuel", "cabin class", "class",
+        "disposal", "disposal method", "disposal route", "mode of disposal", "current fate",
+        "dumping processing yard", "dump site c d plant", "processing yard", "treatment method",
+        "disposed at", "channelised to", "aggregator", "party",
+        "own vehicle fuel", "vehicle fuel", "fuel type", "fuel",
+        "is your vehicle petrol diesel cng or electric",
+        "cabin class", "booking class", "cabin cd", "class",
     ],
     "hotel_nights": [
         "hotel nights", "no of nights", "room nights", "nights stayed", "nights",
     ],
     "days_per_week": [
         "days per week", "wfo days per wk", "onsite days wk", "days commuted",
-        "days in office", "working days", "office days",
+        "days in office", "office days travelled", "office attendance days week",
+        "how many days did you come to office last week", "working days", "office days",
     ],
     "activity_value": [
         "distance", "distance km", "distance kms", "distance miles", "distance mi",
-        "haul km", "passenger km", "passenger miles", "mileage", "miles",
-        "one way km", "one way miles", "approx km one way", "home to campus km",
-        "round trip km", "round trip miles", "commute distance", "qty", "quantity",
-        "quantity kg", "amount", "weight", "weight kg", "approx wt kg", "mass kg",
-        "net weight", "waste weight", "tonnes",
+        "actual kms", "actual km", "planned kms", "planned km", "total kms", "total run km",
+        "approx kms", "kms claimed", "stage km", "gcd km", "route length km",
+        "home to work distance km", "roughly how many km is your home from office",
+        "zone distance slab", "haul km", "passenger km", "passenger miles", "mileage", "miles",
+        "one way km", "one way kms", "avg one way km", "one way miles",
+        "approx km one way", "home to campus km", "round trip km", "round trip miles",
+        "commute distance", "qty", "quantity", "quantity kg", "qty sold kgs",
+        "total quantity mt", "tonnage mt", "est tonnes", "garbage lifted tons",
+        "wet input kg", "sample wt kg", "total kg", "amount", "weight", "weight kg",
+        "approx wt kg", "mass kg", "net weight", "net wt kg", "waste weight", "tonnes", "kgs",
     ],
     "unit": [
         "unit", "units", "uom", "unit of measure", "measurement unit",
     ],
     "date_occurred": [
         "date", "travel date", "booking date", "trip date", "collection day",
-        "pickup date", "activity date", "transaction date", "month", "period",
+        "pickup date", "activity date", "transaction date", "posting date",
+        "journey dt", "journey on", "doj", "dep dt", "log date", "date of sale",
+        "garage out date", "visit date", "month", "period",
     ],
     "department": [
         "dept", "department", "reporting office", "office location", "location",
         "plant site", "facility", "branch", "site", "venue city",
+        "which office do you report to", "pick up zone",
     ],
     "employee_or_entity": [
-        "emp id", "employee id", "emp code", "employee", "employee name",
+        "emp id", "employee id", "emp code", "traveller emp code", "employee number",
+        "emp no", "employee", "employee name", "staff", "pax name", "guest", "driver",
         "passenger", "passenger name", "attendee", "staff code", "badge no", "emp dept",
-        "vendor", "collected by", "hauler", "supplier",
+        "vendor", "collected by", "hauler", "supplier", "transporter", "contractor",
     ],
 }
 
 NON_ACTIVITY_NUMERIC = {
-    "cost", "cost inr", "fare", "fare inr", "price", "price usd", "per diem",
-    "per diem inr", "rate", "ticket cost", "reimbursement", "no of bags", "bags",
+    "cost", "cost inr", "fare", "fare inr", "fare paid", "basic fare", "total fare",
+    "ticket fare", "tickets cost", "stay cost", "tkt amt", "price", "price usd",
+    "per diem", "per diem inr", "rate", "rate per kg", "ticket cost", "reimbursement",
+    "claim amt", "transaction amount", "amount paid", "bill amount", "sale value",
+    "landfill tipping fee", "monthly deduction", "toll parking", "k3", "yq",
+    "no of bags", "bags", "no of units", "number of units", "total units",
+    "truck loads", "trips made", "passengers boarded", "opening km", "closing km",
+    "machine hours", "garden trimmings kg", "compost output kg",
     "residence pincode", "pincode", "zip", "emp code", "employee id",
-    "wfh days", "remote days wk",
+    "employee number", "emp no", "wfh days", "remote days wk", "sl", "sl no", "seg id",
 }
 
 _gemini_client = None
@@ -99,14 +125,36 @@ def extract_unit_hint_from_header(col_name: str) -> str:
         return "km"
     if tokens & {"mile", "miles", "mi", "mileage", "pmi"} or "one way miles" in norm:
         return "miles"
-    if tokens & {"kg", "kgs", "kilogram", "kilograms"}:
+    if tokens & {"nmi", "nm"} or "nautical mile" in norm:
+        return "nautical miles"
+    if tokens & {"meter", "meters", "metre", "metres"}:
+        return "meters"
+    if tokens & {"yard", "yards", "yd", "yds"}:
+        return "yards"
+    if tokens & {"foot", "feet", "ft"}:
+        return "feet"
+    if tokens & {"kg", "kgs", "kilogram", "kilograms", "kilogramme", "kilogrammes", "kilo", "kilos"}:
         return "kg"
-    if tokens & {"g", "gm", "gms", "gram", "grams"}:
+    if tokens & {"g", "gm", "gms", "gram", "grams", "gramme", "grammes"}:
         return "g"
+    if tokens & {"mg", "milligram", "milligrams"}:
+        return "mg"
+    if "short ton" in norm or "us ton" in norm:
+        return "short tons"
+    if "long ton" in norm or "imperial ton" in norm or "uk ton" in norm:
+        return "long tons"
     if tokens & {"ton", "tons", "tonne", "tonnes", "mt"} or "metric ton" in norm:
         return "tonnes"
+    if tokens & {"quintal", "quintals", "qtl"}:
+        return "quintals"
+    if tokens & {"lb", "lbs", "pound", "pounds"}:
+        return "lbs"
+    if tokens & {"oz", "ounce", "ounces"}:
+        return "oz"
     if tokens & {"night", "nights"} or "room night" in norm:
         return "room-night"
+    if tokens & {"hour", "hours", "hr", "hrs"}:
+        return "hour"
     return ""
 
 
@@ -181,9 +229,15 @@ def _fuzzy_map_columns(columns: list[str]) -> tuple[dict, dict]:
             norm_col = _norm_header(col)
             if not norm_col:
                 continue
-            if field == "activity_value" and norm_col in NON_ACTIVITY_NUMERIC:
+            if field in {"activity_value", "unit", "activity_type"} and norm_col in NON_ACTIVITY_NUMERIC:
                 continue
             score = _best_fuzzy_score(norm_col, FIELD_ALIASES[field])
+            if field == "activity_value" and score >= FUZZY_THRESHOLD:
+                col_tokens = set(norm_col.split())
+                if col_tokens & {"actual", "net", "claimed", "verified"}:
+                    score += 0.02
+                elif col_tokens & {"planned", "plan", "est", "estimated", "approx", "target"}:
+                    score -= 0.03
             if score > best_score:
                 best_score = score
                 best_col = col

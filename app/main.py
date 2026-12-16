@@ -1,6 +1,7 @@
 import sys
 import os
 import time
+import html
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -28,10 +29,9 @@ from app.services.api_client import (
     api_get_recent_uploads,
     api_ingest_file,
     api_list_batches,
+    api_get_batch_activities,
     api_list_emissions,
     api_get_emission_detail,
-    api_list_review_items,
-    api_resolve_review_item,
     api_list_factors,
     api_update_factor,
     api_list_factor_logs,
@@ -89,8 +89,18 @@ def inject_platform_css(is_auth: bool = False):
             font-size: 13.5px !important;
             justify-content: flex-start !important;
             text-align: left !important;
+            width: 100% !important;
             transition: all 0.16s ease !important;
             margin-bottom: 2px !important;
+        }
+        section[data-testid="stSidebar"] div.stButton > button > div,
+        section[data-testid="stSidebar"] div.stButton > button [data-testid="stMarkdownContainer"] {
+            justify-content: flex-start !important;
+            text-align: left !important;
+            width: 100% !important;
+        }
+        section[data-testid="stSidebar"] div.stButton > button [data-testid="stMarkdownContainer"] p {
+            text-align: left !important;
         }
         section[data-testid="stSidebar"] div.stButton > button[kind="secondary"] {
             background: transparent !important;
@@ -292,6 +302,28 @@ def inject_platform_css(is_auth: bool = False):
             color: #334155;
             margin-top: 8px;
         }
+        .math-basis-box {
+            background: #F0F5FF;
+            border: 1px solid #C7D7FE;
+            border-left: 4px solid #3859C7;
+            padding: 12px 16px;
+            border-radius: 8px;
+            font-size: 13px;
+            color: #1E293B;
+            margin-top: 10px;
+            line-height: 1.6;
+        }
+        .math-col-code {
+            display: inline-block;
+            background: #FFFFFF;
+            border: 1px solid #BFDBFE;
+            border-radius: 5px;
+            padding: 1px 8px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12px;
+            font-weight: 600;
+            color: #1D4ED8;
+        }
         .recent-item {
             padding: 11px 12px;
             border-radius: 10px;
@@ -445,7 +477,7 @@ def _dialog_stat_card(col, label: str, value: str):
 
 
 @st.dialog("Upload Batch Details", width="large")
-def show_batch_details(row):
+def show_batch_details(jwt_token: str, row: dict):
     conf_val = row.get("confidence_score")
     conf_txt = f"{float(conf_val):.0%}" if pd.notna(conf_val) and conf_val is not None else "—"
     c1, c2, c3 = st.columns([0.8, 1.5, 0.9])
@@ -458,9 +490,41 @@ def show_batch_details(row):
     st.markdown(f"**Total Records:** {int(row['total_records']):,} rows")
     st.markdown(f"**File Size:** {row['file_size_bytes'] / 1024:.1f} KB ({row['file_size_bytes']:,} bytes)")
     st.markdown(f"**Uploaded On:** {ts_str}")
-    st.markdown(f"**SHA-256 Fingerprint:** `{row['file_hash_sha256']}`")
-    st.markdown("**Detected Columns:**")
-    st.json(row["raw_columns"])
+
+    try:
+        batch_acts = api_get_batch_activities(jwt_token, int(row["batch_id"]))
+    except JWTAuthError as err:
+        _invalidate_jwt_and_redirect(str(err))
+        return
+    except APIRequestError:
+        batch_acts = []
+
+    if batch_acts:
+        st.markdown("**Batch Calculation Output Table:**")
+        df_b_acts = pd.DataFrame([
+            {
+                "Row #": idx,
+                "Activity": str(a.get("activity_type") or "—").replace("_", " "),
+                "Math Column": a.get("math_column") or "—",
+                "Emission Factor Used": (
+                    f"#{a['factor_id']} · {a['activity_type']} ({float(a['co2e_factor']):.6f} kg/{a.get('factor_unit') or a.get('standard_unit') or ''})"
+                    if a.get("factor_id") is not None and a.get("co2e_factor") is not None
+                    else "— (Not Calculated)"
+                ),
+                "How It's Calculated": a.get("calculation_formula") or (
+                    f"Not calculated — {a['review_reason']}" if a.get("review_reason") else "—"
+                ),
+                "Emission Value (kg CO₂e)": (
+                    f"{float(a['total_co2e_kg']):,.4f} kg" if a.get("total_co2e_kg") is not None else "—"
+                ),
+                "Sent to Gemini": "True" if bool(a.get("sent_to_gemini")) else "False",
+            }
+            for idx, a in enumerate(batch_acts, start=1)
+        ])
+        st.dataframe(df_b_acts, use_container_width=True, hide_index=True)
+
+    with st.expander("Detected Raw Columns"):
+        st.json(row["raw_columns"])
 
 
 @st.dialog("Emission Factor Details", width="large")
@@ -491,71 +555,23 @@ def show_activity_details(jwt_token: str, activity_id: int):
     std_u = row.get("standard_unit") or ""
     fac_v = float(row["co2e_factor"] or 0)
     co2_v = float(row["total_co2e_kg"] or 0)
-    c1, c2, c3 = st.columns([0.8, 1.2, 1.1])
+    sent_gem_str = "True" if bool(row.get("sent_to_gemini")) else "False"
+    formula_txt = row.get("calculation_formula") or (
+        f"{std_v:,.2f} {std_u} × {fac_v:.6f} kg/{row.get('factor_unit', std_u)} = {co2_v:,.4f} kg CO₂e"
+    )
+    c1, c2, c3, c4 = st.columns([0.8, 1.2, 1.1, 0.9])
     _dialog_stat_card(c1, "Activity", f"#{row['activity_id']}")
     _dialog_stat_card(c2, "Factor Recorded", f"#{row['factor_id']} ({fac_v:.4f})")
     _dialog_stat_card(c3, "Calculated CO₂e", f"{co2_v:,.2f} kg")
+    _dialog_stat_card(c4, "Sent to Gemini", sent_gem_str)
     st.write("")
-    st.markdown(f"**Calculation:** `{std_v:,.2f} {std_u} × {fac_v:.6f} kg/{row.get('factor_unit', std_u)} = {co2_v:,.4f} kg CO₂e`")
+    st.markdown(f"**Math Column Used:** `{row.get('math_column') or '—'}`")
+    st.markdown(f"**How It's Calculated:** `{formula_txt}`")
     st.markdown(f"**Batch:** #{row['batch_id']}  ·  **Category:** Scope 3 Category {row['detected_category']}")
     st.markdown(f"**Activity Type:** {str(row['activity_type']).replace('_', ' ').title()}  ·  **Date:** {row['date_occurred'] or '—'}")
     st.markdown(f"**Department:** {row['department'] or '—'}  ·  **Entity:** {row['employee_or_entity'] or '—'}")
     st.markdown("**Original Row Data:**")
     st.json(row.get("raw_payload") or {})
-
-
-@st.dialog("Resolve Review List Item", width="large")
-def show_review_details(jwt_token: str, row: dict):
-    st.markdown(f"**Activity #{row['activity_id']}** from `{row['filename']}` (Batch #{row['batch_id']})")
-    st.warning(f"Reason routed to review: {row['review_reason']}")
-    st.markdown("**Original Row Data:**")
-    st.json(row.get("raw_payload") or {})
-
-    try:
-        factors_list = api_list_factors(jwt_token)
-    except JWTAuthError as err:
-        _invalidate_jwt_and_redirect(str(err))
-        return
-    except APIRequestError as err:
-        st.error(str(err))
-        return
-
-    if factors_list:
-        df_fac = pd.DataFrame(factors_list)
-        row_cat = row.get("detected_category")
-        if pd.notna(row_cat) and row_cat in (5, 6, 7):
-            # Put matching Scope 3 category factors first for quick selection
-            df_fac["_match"] = (df_fac["scope_category"] != int(row_cat)).astype(int)
-            df_fac = df_fac.sort_values(["_match", "scope_category", "activity_type"])
-
-        st.divider()
-        st.markdown("##### Assign Emission Factor & Calculate")
-        with st.form(f"resolve_form_{row['activity_id']}"):
-            fac_opts = {
-                f"#{r['factor_id']} · Cat {r['scope_category']} · {str(r['activity_type']).replace('_', ' ').title()} ({float(r['co2e_factor']):.4f} kg/{r['unit']})": int(r["factor_id"])
-                for _, r in df_fac.iterrows()
-            }
-            chosen_label = st.selectbox("Select Matching Emission Factor", list(fac_opts.keys()))
-            default_val = (
-                float(row["standard_value"])
-                if pd.notna(row.get("standard_value")) and row.get("standard_value") is not None and float(row["standard_value"]) >= 0
-                else 0.0
-            )
-            std_val = st.number_input("Standardized Value (in factor's unit)", min_value=0.0, value=default_val, format="%.4f")
-            if st.form_submit_button("Approve & Calculate CO₂e", type="primary", use_container_width=True):
-                try:
-                    api_resolve_review_item(
-                        jwt_token=jwt_token,
-                        activity_id=int(row["activity_id"]),
-                        factor_id=fac_opts[chosen_label],
-                        standard_value=std_val,
-                    )
-                    st.success("Row calculated via JWT API and moved to Activities & Emissions!")
-                    st.rerun()
-                except JWTAuthError as err:
-                    _invalidate_jwt_and_redirect(str(err))
-                except (APIPermissionError, APIRequestError) as err:
-                    st.error(str(err))
 
 
 # ── Dashboard View (100% JWT API Driven) ──
@@ -593,7 +609,7 @@ def show_dashboard(jwt_token: str):
             <div class="kpi-royal">
                 <div class="kpi-lbl-dark">Ingested Batches</div>
                 <p class="kpi-val-dark">{total_batches}</p>
-                <div class="kpi-sub-dark">Verified SHA-256 file logs</div>
+                <div class="kpi-sub-dark">Uploaded activity file logs</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -749,7 +765,6 @@ with st.sidebar:
                 <span class="role-badge">{role_txt}</span>
             </div>
             <div style="font-size:11.5px;opacity:0.8;">{user['email']}</div>
-            <div class="jwt-badge">JWT Verified · {mins_remaining}m left</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -761,9 +776,7 @@ with st.sidebar:
         ]),
         ("Data & Emissions", [
             ("Upload & Classify", ":material/cloud_upload:"),
-            ("Upload Batches", ":material/folder_open:"),
-            ("Activities & Emissions", ":material/bar_chart:"),
-            ("Review List", ":material/fact_check:"),
+            ("Emissions Ledger", ":material/folder_open:"),
         ]),
     ]
     if is_admin:
@@ -970,14 +983,130 @@ try:
                         )
 
                     if calc_summary:
+                        t_sums = calc_summary.get("table_summaries") or []
+                        math_basis = calc_summary.get("math_basis") or {}
+                        records_out = calc_summary.get("records") or []
+                        gem_count = int(calc_summary.get("gemini_records_count", 0))
+
+                        # Prominent Math Column Basis Callout
+                        if len(t_sums) > 1:
+                            basis_lines = []
+                            for ts in t_sums:
+                                mb = ts.get("math_basis") or {}
+                                m_col = html.escape(str(mb.get("math_columns_summary") or "—"))
+                                a_col = html.escape(str(mb.get("activity_columns_summary") or "—"))
+                                u_src = html.escape(str(mb.get("unit_source_summary") or "—"))
+                                basis_lines.append(
+                                    f"<div><b>Table {ts['table_index']} ({html.escape(str(ts['category']))}):</b> "
+                                    f"Math Column: <span class='math-col-code'>{m_col}</span> · "
+                                    f"Activity Column: <span class='math-col-code'>{a_col}</span> · "
+                                    f"Unit Source: {u_src}</div>"
+                                )
+                            st.markdown(
+                                f"<div class='math-basis-box'><b>Calculation Basis (Columns Used for Math):</b>"
+                                f"{''.join(basis_lines)}</div>",
+                                unsafe_allow_html=True,
+                            )
+                        elif math_basis:
+                            m_col = html.escape(str(math_basis.get("math_columns_summary") or "—"))
+                            a_col = html.escape(str(math_basis.get("activity_columns_summary") or "—"))
+                            u_src = html.escape(str(math_basis.get("unit_source_summary") or "—"))
+                            st.markdown(
+                                f"<div class='math-basis-box'>"
+                                f"<div><b>Calculation Basis — Math Column(s) Used:</b> <span class='math-col-code'>{m_col}</span></div>"
+                                f"<div style='margin-top:4px;font-size:12.5px;color:#334155;'>"
+                                f"<b>Activity / Mode Column(s):</b> <span class='math-col-code'>{a_col}</span> &nbsp;·&nbsp; "
+                                f"<b>Unit Detection:</b> {u_src}</div>"
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+
                         st.write("")
-                        m1, m2, m3 = st.columns(3)
+                        m1, m2, m3, m4 = st.columns(4)
                         m1.metric("Calculated Rows", calc_summary["calculated_rows"])
                         m2.metric("Total CO₂e Calculated", f"{calc_summary['total_co2e_kg']:,.2f} kg")
-                        m3.metric("Routed to Review List", calc_summary["review_rows"])
+                        m3.metric("Uncalculated Rows", calc_summary["review_rows"])
+                        m4.metric("Sent to Gemini", f"{gem_count} / {len(records_out)} rows")
 
-                        if st.toggle("Show Column Mapping", value=False, key=f"colmap_{upload_key}"):
-                            t_sums = calc_summary.get("table_summaries") or []
+                        # Explain which columns/rows could not be calculated and why
+                        uncalc_records = [r for r in records_out if r.get("status") != "calculated"]
+                        if uncalc_records:
+                            grouped_reasons: dict[tuple[str, str], int] = {}
+                            for ur in uncalc_records:
+                                u_col = str(ur.get("math_column") or "Unmapped Quantity Column")
+                                u_why = str(ur.get("review_reason") or "Missing matching factor or numeric quantity")
+                                grouped_reasons[(u_col, u_why)] = grouped_reasons.get((u_col, u_why), 0) + 1
+                            bullets = "<br>".join(
+                                f"• <b>Column:</b> <code>{html.escape(col)}</code> — {html.escape(why)} ({cnt} row{'s' if cnt > 1 else ''})"
+                                for (col, why), cnt in grouped_reasons.items()
+                            )
+                            st.warning(f"**Why some rows could not be calculated:**\n\n" + "\n".join(
+                                f"- **Column `{col}`**: {why} ({cnt} row{'s' if cnt > 1 else ''})"
+                                for (col, why), cnt in grouped_reasons.items()
+                            ))
+
+                        # Per-Record Calculation Output Table
+                        if records_out:
+                            hdr_l, hdr_r = st.columns([4, 1.3])
+                            with hdr_l:
+                                st.markdown("##### Calculation Output Table")
+                            df_out_csv = pd.DataFrame([
+                                {
+                                    "Row #": idx,
+                                    "Activity": (
+                                        f"{r.get('raw_activity')} -> {r.get('activity_type')}"
+                                        if r.get("raw_activity") and r.get("raw_activity") != r.get("activity_type")
+                                        else (r.get("activity_type") or "—")
+                                    ),
+                                    "Math Column Used": r.get("math_column") or "—",
+                                    "Unit": r.get("original_unit") or r.get("standard_unit") or "—",
+                                    "Unit After Conversion": r.get("standard_unit") or "—",
+                                    "Emission Factor Used": r.get("factor_used") or "— (Not Calculated)",
+                                    "How It's Calculated": r.get("calculation_formula") or "—",
+                                    "Emission Value (kg CO2e)": (
+                                        round(float(r["total_co2e_kg"]), 4)
+                                        if r.get("total_co2e_kg") is not None
+                                        else None
+                                    ),
+                                    "Sent to Gemini": bool(r.get("sent_to_gemini", False)),
+                                }
+                                for idx, r in enumerate(records_out, start=1)
+                            ])
+                            with hdr_r:
+                                st.download_button(
+                                    label="Export Output CSV",
+                                    data=df_out_csv.to_csv(index=False).encode("utf-8"),
+                                    file_name=f"{os.path.splitext(card['filename'])[0]}_calculation_output.csv",
+                                    mime="text/csv",
+                                    key=f"dl_out_{upload_key}",
+                                    use_container_width=True,
+                                )
+
+                            df_out_ui = pd.DataFrame([
+                                {
+                                    "Row #": idx,
+                                    "Activity": (
+                                        f"{r.get('raw_activity')} ({r.get('activity_type')})"
+                                        if r.get("raw_activity") and r.get("raw_activity") != r.get("activity_type")
+                                        else (r.get("activity_type") or "—")
+                                    ),
+                                    "Math Column Used": r.get("math_column") or "—",
+                                    "Unit": r.get("original_unit") or r.get("standard_unit") or "—",
+                                    "Unit After Conversion": r.get("standard_unit") or "—",
+                                    "Emission Factor Used": r.get("factor_used") or "— (Not Calculated)",
+                                    "How It's Calculated": r.get("calculation_formula") or "—",
+                                    "Emission Value (kg CO₂e)": (
+                                        f"{float(r['total_co2e_kg']):,.4f} kg"
+                                        if r.get("total_co2e_kg") is not None
+                                        else "— (Not Calculated)"
+                                    ),
+                                    "Sent to Gemini": "True" if bool(r.get("sent_to_gemini", False)) else "False",
+                                }
+                                for idx, r in enumerate(records_out, start=1)
+                            ])
+                            st.dataframe(df_out_ui, use_container_width=True, hide_index=True)
+
+                        if st.toggle("Show Full Schema Column Mapping", value=False, key=f"colmap_{upload_key}"):
                             if len(t_sums) > 1:
                                 map_tabs = st.tabs([f"Table {ts['table_index']} ({ts['category']})" for ts in t_sums])
                                 for m_tab, ts in zip(map_tabs, t_sums):
@@ -994,109 +1123,86 @@ try:
                                 ]
                                 st.dataframe(pd.DataFrame(mapped_pairs), use_container_width=True, hide_index=True)
 
-    elif page == "Upload Batches":
+    elif page == "Emissions Ledger":
         render_header(
-            "Source File Audit",
-            "Upload Batches",
-            "Select any row to inspect its SHA-256 fingerprint, size, category, confidence, and detected column schema.",
+            "Data & Emissions Ledger",
+            "Emissions Ledger",
+            "Inspect uploaded file batches and standardized activities & calculated emissions.",
         )
         batches_list = api_list_batches(jwt_token)
-        df_batches = pd.DataFrame(batches_list)
-        with st.container(border=True):
-            if df_batches.empty:
-                st.info("No upload batches logged yet.")
-            else:
-                display_batches = pd.DataFrame({
-                    "Batch #": df_batches["batch_id"].apply(lambda x: f"#{x}"),
-                    "File Name": df_batches["filename"],
-                    "Category": df_batches["detected_category"].fillna("—"),
-                    "Confidence": df_batches["confidence_score"].apply(
-                        lambda c: f"{float(c):.0%}" if pd.notna(c) and c is not None else "—"
-                    ),
-                    "Records": df_batches["total_records"].apply(lambda x: f"{int(x):,} rows"),
-                    "File Size": df_batches["file_size_bytes"].apply(lambda b: f"{b / 1024:.1f} KB"),
-                    "Uploaded On": pd.to_datetime(df_batches["upload_timestamp"]).dt.strftime("%d %b %Y · %I:%M %p"),
-                })
-                event = st.dataframe(
-                    display_batches,
-                    use_container_width=True,
-                    hide_index=True,
-                    on_select="rerun",
-                    selection_mode="single-row",
-                )
-                if event.selection.rows:
-                    show_batch_details(df_batches.iloc[event.selection.rows[0]].to_dict())
-
-    elif page == "Activities & Emissions":
-        render_header(
-            "Results Ledger",
-            "Standardized Activities & Calculated Emissions",
-            "Every calculated row records its exact emission factor ID, converted standard value, and CO₂e output.",
-        )
         emissions_list = api_list_emissions(jwt_token)
-        df_act = pd.DataFrame(emissions_list)
-        with st.container(border=True):
-            if df_act.empty:
-                st.info("No calculated emissions recorded yet. Upload an activity file in Upload & Classify.")
-            else:
-                display_act = pd.DataFrame({
-                    "Activity #": df_act["activity_id"].apply(lambda x: f"#{x}"),
-                    "Batch #": df_act["batch_id"].apply(lambda x: f"#{x}"),
-                    "Scope": df_act["detected_category"].apply(lambda c: f"Category {c}"),
-                    "Activity Type": df_act["activity_type"].astype(str).str.replace("_", " ").str.title(),
-                    "Standard Value": df_act.apply(
-                        lambda r: f"{float(r['standard_value'] or 0):,.2f} {r['standard_unit'] or ''}", axis=1
-                    ),
-                    "Factor Recorded": df_act.apply(
-                        lambda r: f"#{r['factor_id']} ({float(r['co2e_factor']):.4f} kg/{r['factor_unit']})", axis=1
-                    ),
-                    "Total CO₂e": df_act["total_co2e_kg"].fillna(0).apply(lambda v: f"{float(v):,.2f} kg"),
-                })
-                event = st.dataframe(
-                    display_act,
-                    use_container_width=True,
-                    hide_index=True,
-                    on_select="rerun",
-                    selection_mode="single-row",
-                )
-                if event.selection.rows:
-                    selected_id = int(df_act.iloc[event.selection.rows[0]]["activity_id"])
-                    show_activity_details(jwt_token, selected_id)
 
-    elif page == "Review List":
-        render_header(
-            "Exception Handling",
-            "Review List (Unmatched or Incomplete Rows)",
-            "Rows where no emission factor matched or the numeric value/unit needed manual verification. Click any row to assign a factor.",
-        )
-        review_list = api_list_review_items(jwt_token)
-        df_rev = pd.DataFrame(review_list)
-        with st.container(border=True):
-            if df_rev.empty:
-                st.success("Review List is clear — all ingested activity rows matched an emission factor.")
-            else:
-                display_rev = pd.DataFrame({
-                    "Activity #": df_rev["activity_id"].apply(lambda x: f"#{x}"),
-                    "Batch #": df_rev["batch_id"].apply(lambda x: f"#{x}"),
-                    "File Name": df_rev["filename"],
-                    "Raw Activity": df_rev["activity_type"],
-                    "Converted Value": df_rev.apply(
-                        lambda r: f"{float(r['standard_value']):,.2f} {r['standard_unit'] or ''}"
-                        if pd.notna(r["standard_value"]) and r["standard_value"] is not None
-                        else "—",
-                        axis=1,
-                    ),
-                    "Reason for Review": df_rev["review_reason"],
-                })
-                event = st.dataframe(
-                    display_rev,
-                    use_container_width=True,
-                    hide_index=True,
-                    on_select="rerun",
-                    selection_mode="single-row",
-                )
-                if event.selection.rows:
-                    show_review_details(jwt_token, df_rev.iloc[event.selection.rows[0]].to_dict())
+        tab_batches, tab_emissions = st.tabs([
+            "Uploaded Files",
+            "Activities & Emissions",
+        ])
+
+        with tab_batches:
+            df_batches = pd.DataFrame(batches_list)
+            with st.container(border=True):
+                if df_batches.empty:
+                    st.info("No upload batches logged yet.")
+                else:
+                    display_batches = pd.DataFrame({
+                        "Batch #": df_batches["batch_id"].apply(lambda x: f"#{x}"),
+                        "File Name": df_batches["filename"],
+                        "Category": df_batches["detected_category"].fillna("—"),
+                        "Confidence": df_batches["confidence_score"].apply(
+                            lambda c: f"{float(c):.0%}" if pd.notna(c) and c is not None else "—"
+                        ),
+                        "Records": df_batches["total_records"].apply(lambda x: f"{int(x):,} rows"),
+                        "File Size": df_batches["file_size_bytes"].apply(lambda b: f"{b / 1024:.1f} KB"),
+                        "Uploaded On": pd.to_datetime(df_batches["upload_timestamp"]).dt.strftime("%d %b %Y · %I:%M %p"),
+                    })
+                    event_b = st.dataframe(
+                        display_batches,
+                        use_container_width=True,
+                        hide_index=True,
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key="tbl_upload_batches",
+                    )
+                    if event_b.selection.rows:
+                        show_batch_details(jwt_token, df_batches.iloc[event_b.selection.rows[0]].to_dict())
+
+        with tab_emissions:
+            df_act = pd.DataFrame(emissions_list)
+            with st.container(border=True):
+                if df_act.empty:
+                    st.info("No calculated emissions recorded yet. Upload an activity file in Upload & Classify.")
+                else:
+                    display_act = pd.DataFrame({
+                        "Activity #": df_act["activity_id"].apply(lambda x: f"#{x}"),
+                        "Batch #": df_act["batch_id"].apply(lambda x: f"#{x}"),
+                        "Scope": df_act["detected_category"].apply(lambda c: f"Category {c}"),
+                        "Activity Type": df_act["activity_type"].astype(str).str.replace("_", " ").str.title(),
+                        "Math Column": df_act["math_column"].fillna("—") if "math_column" in df_act.columns else "—",
+                        "Factor Used": df_act.apply(
+                            lambda r: f"#{r['factor_id']} ({float(r['co2e_factor']):.6f} kg/{r['factor_unit']})", axis=1
+                        ),
+                        "How It's Calculated": (
+                            df_act["calculation_formula"].fillna("—")
+                            if "calculation_formula" in df_act.columns
+                            else "—"
+                        ),
+                        "Emission Value": df_act["total_co2e_kg"].fillna(0).apply(lambda v: f"{float(v):,.4f} kg"),
+                        "Sent to Gemini": (
+                            df_act["sent_to_gemini"].apply(lambda b: "True" if bool(b) else "False")
+                            if "sent_to_gemini" in df_act.columns
+                            else "False"
+                        ),
+                    })
+                    event_e = st.dataframe(
+                        display_act,
+                        use_container_width=True,
+                        hide_index=True,
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key="tbl_activities_emissions",
+                    )
+                    if event_e.selection.rows:
+                        selected_id = int(df_act.iloc[event_e.selection.rows[0]]["activity_id"])
+                        show_activity_details(jwt_token, selected_id)
 
     elif page == "Emission Factors" and is_admin:
         render_header(

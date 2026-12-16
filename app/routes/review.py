@@ -16,6 +16,7 @@ def _clean_val(v):
 
 def _serialize_review_row(r) -> dict:
     scope_cat = int(r["detected_category"]) if pd.notna(r["detected_category"]) else None
+    sent_gem = bool(r["sent_to_gemini"]) if pd.notna(r.get("sent_to_gemini")) and r.get("sent_to_gemini") is not None else False
     return {
         "activity_id": int(r["activity_id"]),
         "batch_id": int(r["batch_id"]),
@@ -23,8 +24,11 @@ def _serialize_review_row(r) -> dict:
         "scope_category": scope_cat,
         "detected_category": scope_cat,
         "activity_type": _clean_val(r["activity_type"]),
+        "math_column": _clean_val(r.get("math_column")) or "—",
         "standard_value": float(r["standard_value"]) if pd.notna(r["standard_value"]) else None,
         "standard_unit": _clean_val(r["standard_unit"]),
+        "calculation_formula": _clean_val(r.get("calculation_formula")),
+        "sent_to_gemini": sent_gem,
         "review_reason": _clean_val(r["review_reason"]),
         "date_occurred": str(r["date_occurred"]) if pd.notna(r.get("date_occurred")) else None,
         "department": _clean_val(r.get("department")),
