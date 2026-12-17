@@ -85,6 +85,11 @@ def _request(
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError):
             _live_skip_until = time.monotonic() + 15.0
+        except httpx.TimeoutException:
+            raise APIRequestError(
+                "The request timed out while processing. Please retry or test with a smaller file.",
+                status_code=504,
+            )
 
     if resp is None:
         asgi = _get_asgi_client()
@@ -166,9 +171,23 @@ def api_delete_batch(jwt_token: str, batch_id: int) -> dict:
     return _request("DELETE", f"/batches/{batch_id}", jwt_token=jwt_token)
 
 
-# ── 5. Activities & Calculated Emissions (JWT Protected) ──
+# ── 5. Activities & Calculated Outcomes (JWT Protected) ──
 def api_list_emissions(jwt_token: str, limit: int = 2000) -> list[dict]:
     return _request("GET", "/emissions", jwt_token=jwt_token, params={"limit": limit})
+
+
+def api_list_outcomes(
+    jwt_token: str,
+    batch_id: int | None = None,
+    only_calculated: bool = False,
+    limit: int = 2000,
+) -> list[dict]:
+    return _request(
+        "GET",
+        "/emissions/outcomes",
+        jwt_token=jwt_token,
+        params={"batch_id": batch_id, "only_calculated": only_calculated, "limit": limit},
+    )
 
 
 def api_get_emission_detail(jwt_token: str, activity_id: int) -> dict:
@@ -205,3 +224,28 @@ def api_update_factor(jwt_token: str, factor_id: int, co2e_factor: float, reason
 
 def api_list_factor_logs(jwt_token: str) -> list[dict]:
     return _request("GET", "/factors/logs", jwt_token=jwt_token)
+
+
+# ── 8. User Activity Logs (JWT Protected) ──
+def api_list_user_logs(jwt_token: str, action_type: str | None = None, limit: int = 300) -> list[dict]:
+    return _request("GET", "/logs", jwt_token=jwt_token, params={"action_type": action_type, "limit": limit})
+
+
+def api_log_ui_event(
+    jwt_token: str,
+    action_type: str,
+    target_entity: str | None = None,
+    target_id: str | None = None,
+    details: str | None = None,
+) -> dict:
+    return _request(
+        "POST",
+        "/logs/event",
+        jwt_token=jwt_token,
+        json_body={
+            "action_type": action_type,
+            "target_entity": target_entity,
+            "target_id": target_id,
+            "details": details,
+        },
+    )

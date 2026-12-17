@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from app.database import get_connection
 from app.routes.deps import get_current_user, require_admin
 from app.schemas import EmissionFactorOut, UpdateFactorRequest
-from app.services.db_service import fetch_factor_change_logs, update_emission_factor
+from app.services.db_service import fetch_factor_change_logs, log_user_activity, update_emission_factor
 
 router = APIRouter(prefix="/factors", tags=["7. Emission Factors (Admin)"])
 
@@ -127,6 +127,14 @@ def edit_emission_factor(
             new_factor=payload.co2e_factor,
             changed_by=admin_user["email"],
             reason=payload.reason,
+        )
+        log_user_activity(
+            user_email=admin_user["email"],
+            action_type="UPDATE_FACTOR",
+            user_role=admin_user.get("role"),
+            target_entity="emission_factor",
+            target_id=str(factor_id),
+            details=f"Updated factor #{factor_id} to {payload.co2e_factor:.6f} kg ({payload.reason or 'No reason specified'})",
         )
         return {
             "message": f"Factor #{factor_id} updated successfully.",

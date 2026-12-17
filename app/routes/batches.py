@@ -3,7 +3,7 @@ import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Query
 from app.database import get_connection
 from app.routes.deps import get_current_user
-from app.services.db_service import fetch_upload_batches
+from app.services.db_service import fetch_upload_batches, fetch_calculated_outcomes, log_user_activity
 
 router = APIRouter(prefix="/batches", tags=["3. Upload Batches"])
 
@@ -80,43 +80,42 @@ def get_batch_activities(
             if not is_admin and owner[0] != current_user["email"]:
                 raise HTTPException(status_code=403, detail="Access denied to another user's batch.")
 
-            query = """
-                SELECT sa.activity_id, sa.detected_category, sa.status, sa.activity_type,
-                       sa.standard_value, sa.standard_unit, sa.review_reason,
-                       ce.factor_id, ce.total_co2e_kg,
-                       sa.math_column, sa.calculation_formula, sa.sent_to_gemini,
-                       ef.co2e_factor, ef.unit
-                FROM standardized_activities sa
-                LEFT JOIN calculated_emissions ce ON sa.activity_id = ce.activity_id
-                LEFT JOIN emission_factors ef ON ce.factor_id = ef.factor_id
-                WHERE sa.batch_id = %s
-            """
-            params = [batch_id]
-            if status:
-                query += " AND sa.status = %s"
-                params.append(status.strip())
-            query += " ORDER BY sa.activity_id ASC;"
-            cur.execute(query, tuple(params))
-            rows = cur.fetchall()
+            df_out = fetch_calculated_outcomes(
+                user_email=current_user["email"],
+                is_admin=is_admin,
+                batch_id=batch_id,
+                only_calculated= (status and status.strip() == "calculated"),
+                limit=2000,
+            )
+
+        if df_out.empty:
+            return []
+        if status and status.strip() != "calculated":
+            df_out = df_out[df_out["status"] == status.strip()]
 
         return [
             {
-                "activity_id": r[0],
-                "scope_category": r[1],
-                "status": r[2],
-                "activity_type": r[3],
-                "standard_value": float(r[4]) if r[4] is not None else None,
-                "standard_unit": r[5],
-                "review_reason": r[6],
-                "factor_id": r[7],
-                "total_co2e_kg": float(r[8]) if r[8] is not None else None,
-                "math_column": r[9] or "—",
-                "calculation_formula": r[10],
-                "sent_to_gemini": bool(r[11]) if r[11] is not None else False,
-                "co2e_factor": float(r[12]) if r[12] is not None else None,
-                "factor_unit": r[13],
+                "outcome_id": int(r["outcome_id"]),
+                "activity_id": int(r["activity_id"]),
+                "scope_category": int(r["scope_category"]) if pd.notna(r["scope_category"]) else None,
+                "status": r["status"],
+                "raw_activity": _clean_val(r.get("raw_activity")),
+                "activity_type": _clean_val(r["activity_type"]),
+                "original_unit": _clean_val(r.get("original_unit")) or "—",
+                "standard_value": float(r["standard_value"]) if pd.notna(r["standard_value"]) else None,
+                "standard_unit": _clean_val(r["standard_unit"]),
+                "uncalculated_reason": _clean_val(r.get("uncalculated_reason")),
+                "review_reason": _clean_val(r.get("uncalculated_reason")),
+                "factor_id": int(r["factor_id"]) if pd.notna(r["factor_id"]) else None,
+                "factor_used": _clean_val(r.get("factor_used")) or "— (Not Calculated)",
+                "total_co2e_kg": float(r["total_co2e_kg"]) if pd.notna(r["total_co2e_kg"]) else None,
+                "math_column": _clean_val(r.get("math_column")) or "—",
+                "calculation_formula": _clean_val(r.get("calculation_formula")),
+                "sent_to_gemini": bool(r["sent_to_gemini"]) if pd.notna(r["sent_to_gemini"]) else False,
+                "co2e_factor": float(r["co2e_factor"]) if pd.notna(r["co2e_factor"]) else None,
+                "factor_unit": _clean_val(r.get("factor_unit")),
             }
-            for r in rows
+            for _, r in df_out.iterrows()
         ]
     finally:
         conn.close()
@@ -139,6 +138,7 @@ def delete_batch(
             if not is_admin and row[0] != current_user["email"]:
                 raise HTTPException(status_code=403, detail="You can only delete batches that you uploaded.")
 
+            cur.execute("DELETE FROM calculated_outcomes WHERE batch_id = %s;", (batch_id,))
             cur.execute(
                 """
                 DELETE FROM calculated_emissions
@@ -149,6 +149,14 @@ def delete_batch(
             cur.execute("DELETE FROM standardized_activities WHERE batch_id = %s;", (batch_id,))
             cur.execute("DELETE FROM upload_batches WHERE batch_id = %s;", (batch_id,))
         conn.commit()
+        log_user_activity(
+            user_email=current_user["email"],
+            action_type="DELETE_BATCH",
+            user_role=current_user.get("role"),
+            target_entity="upload_batch",
+            target_id=str(batch_id),
+            details=f"Deleted uploaded batch #{batch_id} ('{row[1]}') and its standardized/calculated records",
+        )
         return {"message": f"Batch #{batch_id} ('{row[1]}') and its child records deleted successfully."}
     finally:
         conn.close()

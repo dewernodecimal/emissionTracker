@@ -132,6 +132,7 @@ class StandardizedActivity(Base):
     department: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     employee_or_entity: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     raw_payload: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    original_unit: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     standard_value: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 4), nullable=True)
     standard_unit: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     math_column: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -144,6 +145,9 @@ class StandardizedActivity(Base):
     batch: Mapped["UploadBatch"] = relationship("UploadBatch", back_populates="activities")
     calculated_emission: Mapped[Optional["CalculatedEmission"]] = relationship(
         "CalculatedEmission", back_populates="activity", uselist=False, cascade="all, delete-orphan"
+    )
+    calculated_outcome: Mapped[Optional["CalculatedOutcome"]] = relationship(
+        "CalculatedOutcome", back_populates="activity", uselist=False, cascade="all, delete-orphan"
     )
 
 
@@ -211,5 +215,79 @@ class RevokedToken(Base):
 
     jti: Mapped[str] = mapped_column(Text, primary_key=True)
     revoked_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, server_default=func.current_timestamp()
+    )
+
+
+class CalculatedOutcome(Base):
+    """Flattened, UI-ready final outcomes table combining standardized activity, unit conversion, factor, formula, and CO2e."""
+    __tablename__ = "calculated_outcomes"
+    __table_args__ = (
+        Index("idx_outcomes_batch", "batch_id"),
+        Index("idx_outcomes_user", "ingested_by_user"),
+        Index("idx_outcomes_status", "status"),
+    )
+
+    outcome_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    activity_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("standardized_activities.activity_id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    batch_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("upload_batches.batch_id", ondelete="CASCADE"), nullable=False
+    )
+    filename: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    ingested_by_user: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    scope_category: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="calculated", server_default="calculated")
+    raw_activity: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    activity_type: Mapped[str] = mapped_column(Text, nullable=False)
+    math_column: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    original_unit: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    standard_value: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 4), nullable=True)
+    standard_unit: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    factor_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("emission_factors.factor_id"), nullable=True
+    )
+    co2e_factor: Mapped[Optional[Decimal]] = mapped_column(Numeric(12, 6), nullable=True)
+    factor_unit: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    factor_used: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    calculation_formula: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    total_co2e_kg: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 4), nullable=True)
+    total_co2e_tonnes: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 6), nullable=True)
+    sent_to_gemini: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    uncalculated_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    date_occurred: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    department: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    employee_or_entity: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, server_default=func.current_timestamp()
+    )
+
+    activity: Mapped["StandardizedActivity"] = relationship(
+        "StandardizedActivity", back_populates="calculated_outcome"
+    )
+
+
+class UserActivityLog(Base):
+    """Audit log of all user actions performed on the UI and API (uploads, deletes, factor edits, exports, auth)."""
+    __tablename__ = "user_activity_logs"
+    __table_args__ = (
+        Index("idx_user_logs_email", "user_email"),
+        Index("idx_user_logs_action", "action_type"),
+    )
+
+    log_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_email: Mapped[str] = mapped_column(Text, nullable=False)
+    user_role: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    action_type: Mapped[str] = mapped_column(Text, nullable=False)
+    target_entity: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    target_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, server_default=func.current_timestamp()
     )

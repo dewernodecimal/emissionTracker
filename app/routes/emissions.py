@@ -2,7 +2,7 @@ from typing import Optional
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Query
 from app.routes.deps import get_current_user
-from app.services.db_service import fetch_activities_and_emissions
+from app.services.db_service import fetch_activities_and_emissions, fetch_calculated_outcomes
 
 router = APIRouter(prefix="/emissions", tags=["4. Calculated Emissions"])
 
@@ -28,15 +28,20 @@ def _serialize_emission_row(r, include_payload: bool = False) -> dict:
     stored_formula = _clean_val(r.get("calculation_formula")) or default_formula
     sent_gem = bool(r["sent_to_gemini"]) if pd.notna(r.get("sent_to_gemini")) and r.get("sent_to_gemini") is not None else False
     item = {
+        "outcome_id": int(r["outcome_id"]) if "outcome_id" in r and pd.notna(r.get("outcome_id")) else int(r["activity_id"]),
         "activity_id": int(r["activity_id"]),
         "batch_id": int(r["batch_id"]),
+        "filename": _clean_val(r.get("filename")),
         "scope_category": scope_cat,
         "detected_category": scope_cat,
+        "raw_activity": _clean_val(r.get("raw_activity")) or _clean_val(r["activity_type"]),
         "activity_type": _clean_val(r["activity_type"]),
         "math_column": _clean_val(r.get("math_column")) or "—",
+        "original_unit": _clean_val(r.get("original_unit")) or std_unit or "—",
         "standard_value": std_val,
         "standard_unit": std_unit,
         "factor_id": int(r["factor_id"]),
+        "factor_used": _clean_val(r.get("factor_used")) or f"#{int(r['factor_id'])} ({fac_val:.6f} kg/{fac_unit})",
         "co2e_factor": fac_val,
         "factor_unit": fac_unit,
         "calculation_formula": stored_formula,
@@ -72,6 +77,55 @@ def list_calculated_emissions(
     if activity_type:
         df = df[df["activity_type"].astype(str).str.lower() == activity_type.strip().lower()]
     return [_serialize_emission_row(r) for _, r in df.head(limit).iterrows()]
+
+
+@router.get("/outcomes", summary="List All Rows from Flattened Calculated Outcomes Table")
+def list_calculated_outcomes(
+    batch_id: Optional[int] = Query(None, description="Optional filter by source batch_id"),
+    only_calculated: bool = Query(False, description="Set true to exclude uncalculated rows"),
+    limit: int = Query(500, ge=1, le=2000),
+    current_user: dict = Depends(get_current_user),
+):
+    """Read directly from calculated_outcomes (the UI-ready flattened outcomes ledger, including unit conversion and uncalculated diagnostics)."""
+    is_admin = current_user.get("role") == "admin"
+    df = fetch_calculated_outcomes(
+        user_email=current_user["email"],
+        is_admin=is_admin,
+        batch_id=batch_id,
+        only_calculated=only_calculated,
+        limit=limit,
+    )
+    if df.empty:
+        return []
+    out = []
+    for _, r in df.iterrows():
+        out.append({
+            "outcome_id": int(r["outcome_id"]),
+            "activity_id": int(r["activity_id"]),
+            "batch_id": int(r["batch_id"]),
+            "filename": _clean_val(r.get("filename")),
+            "scope_category": int(r["scope_category"]) if pd.notna(r["scope_category"]) else None,
+            "status": r["status"],
+            "raw_activity": _clean_val(r.get("raw_activity")) or _clean_val(r["activity_type"]),
+            "activity_type": _clean_val(r["activity_type"]),
+            "math_column": _clean_val(r.get("math_column")) or "—",
+            "original_unit": _clean_val(r.get("original_unit")) or "—",
+            "standard_value": float(r["standard_value"]) if pd.notna(r["standard_value"]) else None,
+            "standard_unit": _clean_val(r.get("standard_unit")) or "—",
+            "factor_id": int(r["factor_id"]) if pd.notna(r["factor_id"]) else None,
+            "factor_used": _clean_val(r.get("factor_used")) or "— (Not Calculated)",
+            "co2e_factor": float(r["co2e_factor"]) if pd.notna(r["co2e_factor"]) else None,
+            "factor_unit": _clean_val(r.get("factor_unit")),
+            "calculation_formula": _clean_val(r.get("calculation_formula")) or "—",
+            "total_co2e_kg": float(r["total_co2e_kg"]) if pd.notna(r["total_co2e_kg"]) else None,
+            "total_co2e_tonnes": float(r["total_co2e_tonnes"]) if pd.notna(r["total_co2e_tonnes"]) else None,
+            "sent_to_gemini": bool(r["sent_to_gemini"]) if pd.notna(r["sent_to_gemini"]) else False,
+            "uncalculated_reason": _clean_val(r.get("uncalculated_reason")),
+            "date_occurred": str(r["date_occurred"]) if pd.notna(r["date_occurred"]) else None,
+            "department": _clean_val(r.get("department")),
+            "employee_or_entity": _clean_val(r.get("employee_or_entity")),
+        })
+    return out
 
 
 @router.get("/summary", summary="Aggregated Emissions Summary by Category & Activity Type")

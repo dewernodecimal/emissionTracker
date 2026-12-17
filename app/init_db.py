@@ -101,14 +101,72 @@ def init_database(force: bool = False):
     ensure_database_exists()
     engine = get_engine()
 
-    # Create all 9 tables, constraints, and indexes directly from SQLAlchemy ORM models
+    # Create all 11 tables, constraints, and indexes directly from SQLAlchemy ORM models
     Base.metadata.create_all(bind=engine)
 
-    # Non-destructive column sync for existing PostgreSQL installations
+    # Non-destructive column sync & calculated_outcomes backfill for existing PostgreSQL installations
     with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS original_unit TEXT;"))
         conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS math_column TEXT;"))
         conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS calculation_formula TEXT;"))
         conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS sent_to_gemini BOOLEAN NOT NULL DEFAULT FALSE;"))
+        conn.execute(
+            text(
+                """
+                INSERT INTO calculated_outcomes (
+                    activity_id, batch_id, filename, ingested_by_user, scope_category,
+                    status, raw_activity, activity_type, math_column, original_unit,
+                    standard_value, standard_unit, factor_id, co2e_factor, factor_unit,
+                    factor_used, calculation_formula, total_co2e_kg, total_co2e_tonnes,
+                    sent_to_gemini, uncalculated_reason, date_occurred, department, employee_or_entity
+                )
+                SELECT
+                    sa.activity_id,
+                    sa.batch_id,
+                    ub.filename,
+                    ub.ingested_by_user,
+                    sa.detected_category,
+                    sa.status,
+                    sa.activity_type,
+                    sa.activity_type,
+                    COALESCE(sa.math_column, '—'),
+                    COALESCE(sa.original_unit, sa.standard_unit, '—'),
+                    sa.standard_value,
+                    sa.standard_unit,
+                    ce.factor_id,
+                    ef.co2e_factor,
+                    ef.unit,
+                    CASE
+                        WHEN ce.factor_id IS NOT NULL AND ef.factor_id IS NOT NULL THEN
+                            '#' || ef.factor_id || ' · ' || ef.activity_type || ' (' || ef.co2e_factor || ' kg/' || ef.unit || ') [' || COALESCE(ds.source_name, '') || ' ' || COALESCE(ds.version_year::text, '') || ']'
+                        ELSE '— (Not Calculated)'
+                    END,
+                    COALESCE(
+                        sa.calculation_formula,
+                        CASE
+                            WHEN ce.total_co2e_kg IS NOT NULL AND ef.co2e_factor IS NOT NULL THEN
+                                COALESCE(sa.standard_value::text, '0') || ' ' || COALESCE(sa.standard_unit, '') || ' × ' || ef.co2e_factor || ' kg/' || COALESCE(ef.unit, '') || ' = ' || ce.total_co2e_kg || ' kg CO2e'
+                            ELSE 'Not calculated — ' || COALESCE(sa.review_reason, 'Missing factor or quantity')
+                        END
+                    ),
+                    ce.total_co2e_kg,
+                    ce.total_co2e_tonnes,
+                    COALESCE(sa.sent_to_gemini, FALSE),
+                    sa.review_reason,
+                    sa.date_occurred,
+                    sa.department,
+                    sa.employee_or_entity
+                FROM standardized_activities sa
+                JOIN upload_batches ub ON sa.batch_id = ub.batch_id
+                LEFT JOIN calculated_emissions ce ON sa.activity_id = ce.activity_id
+                LEFT JOIN emission_factors ef ON ce.factor_id = ef.factor_id
+                LEFT JOIN data_sources ds ON ef.source_id = ds.id
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM calculated_outcomes co WHERE co.activity_id = sa.activity_id
+                );
+                """
+            )
+        )
 
     SessionLocal = get_session_factory()
     with SessionLocal() as session:

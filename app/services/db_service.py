@@ -107,46 +107,70 @@ def fetch_emission_factors() -> pd.DataFrame:
 
 
 def fetch_activities_and_emissions(user_email: str = None, is_admin: bool = True) -> pd.DataFrame:
-    """Fetch calculated standardized_activities joined with calculated_emissions (scoped per user if Employee)."""
+    """Read calculated rows directly from the flattened UI-ready calculated_outcomes table (scoped per user if Employee)."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
+            base_query = """
+                SELECT co.outcome_id, co.activity_id, co.batch_id, co.filename,
+                       co.scope_category AS detected_category, co.raw_activity,
+                       co.activity_type, co.original_unit, co.standard_value, co.standard_unit,
+                       co.math_column, co.factor_used, co.calculation_formula, co.sent_to_gemini,
+                       co.date_occurred, co.department, co.employee_or_entity,
+                       co.status, co.factor_id, co.co2e_factor, co.factor_unit,
+                       co.total_co2e_kg, co.total_co2e_tonnes, co.created_at AS calculated_at,
+                       sa.confidence_score, sa.raw_payload
+                FROM calculated_outcomes co
+                LEFT JOIN standardized_activities sa ON co.activity_id = sa.activity_id
+                WHERE co.status = 'calculated'
+            """
             if not is_admin and user_email:
                 cur.execute(
-                    """
-                    SELECT sa.activity_id, sa.batch_id, sa.detected_category,
-                           sa.activity_type, sa.standard_value, sa.standard_unit,
-                           sa.math_column, sa.calculation_formula, sa.sent_to_gemini,
-                           sa.date_occurred, sa.department, sa.employee_or_entity,
-                           sa.confidence_score, sa.status, sa.raw_payload,
-                           ce.factor_id, ef.co2e_factor, ef.unit AS factor_unit,
-                           ce.total_co2e_kg, ce.total_co2e_tonnes, ce.calculated_at
-                    FROM standardized_activities sa
-                    JOIN upload_batches ub ON sa.batch_id = ub.batch_id
-                    JOIN calculated_emissions ce ON sa.activity_id = ce.activity_id
-                    JOIN emission_factors ef ON ce.factor_id = ef.factor_id
-                    WHERE sa.status = 'calculated' AND ub.ingested_by_user = %s
-                    ORDER BY sa.activity_id DESC;
-                    """,
+                    base_query + " AND co.ingested_by_user = %s ORDER BY co.activity_id DESC;",
                     (user_email,),
                 )
             else:
-                cur.execute(
-                    """
-                    SELECT sa.activity_id, sa.batch_id, sa.detected_category,
-                           sa.activity_type, sa.standard_value, sa.standard_unit,
-                           sa.math_column, sa.calculation_formula, sa.sent_to_gemini,
-                           sa.date_occurred, sa.department, sa.employee_or_entity,
-                           sa.confidence_score, sa.status, sa.raw_payload,
-                           ce.factor_id, ef.co2e_factor, ef.unit AS factor_unit,
-                           ce.total_co2e_kg, ce.total_co2e_tonnes, ce.calculated_at
-                    FROM standardized_activities sa
-                    JOIN calculated_emissions ce ON sa.activity_id = ce.activity_id
-                    JOIN emission_factors ef ON ce.factor_id = ef.factor_id
-                    WHERE sa.status = 'calculated'
-                    ORDER BY sa.activity_id DESC;
-                    """
-                )
+                cur.execute(base_query + " ORDER BY co.activity_id DESC;")
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+    finally:
+        conn.close()
+
+
+def fetch_calculated_outcomes(
+    user_email: str = None,
+    is_admin: bool = True,
+    batch_id: int = None,
+    only_calculated: bool = False,
+    limit: int = 2000,
+) -> pd.DataFrame:
+    """Fetch rows directly from the flattened calculated_outcomes table (including both calculated and uncalculated rows)."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            query = """
+                SELECT outcome_id, activity_id, batch_id, filename, ingested_by_user,
+                       scope_category, status, raw_activity, activity_type, math_column,
+                       original_unit, standard_value, standard_unit, factor_id, co2e_factor,
+                       factor_unit, factor_used, calculation_formula, total_co2e_kg,
+                       total_co2e_tonnes, sent_to_gemini, uncalculated_reason,
+                       date_occurred, department, employee_or_entity, created_at
+                FROM calculated_outcomes
+                WHERE 1=1
+            """
+            params = []
+            if not is_admin and user_email:
+                query += " AND ingested_by_user = %s"
+                params.append(user_email)
+            if batch_id is not None:
+                query += " AND batch_id = %s"
+                params.append(int(batch_id))
+            if only_calculated:
+                query += " AND status = 'calculated'"
+            query += " ORDER BY activity_id ASC LIMIT %s;"
+            params.append(int(limit))
+            cur.execute(query, tuple(params))
             rows = cur.fetchall()
             cols = [desc[0] for desc in cur.description]
         return pd.DataFrame(rows, columns=cols)
@@ -265,6 +289,106 @@ def fetch_factor_change_logs() -> pd.DataFrame:
                 ORDER BY changed_at DESC;
                 """
             )
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+    finally:
+        conn.close()
+
+
+def ensure_user_activity_logs_table():
+    """Ensure user_activity_logs exists before writing or querying UI/API audit events."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_activity_logs (
+                    log_id SERIAL PRIMARY KEY,
+                    user_email TEXT NOT NULL,
+                    user_role TEXT,
+                    action_type TEXT NOT NULL,
+                    target_entity TEXT,
+                    target_id TEXT,
+                    details TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def log_user_activity(
+    user_email: str,
+    action_type: str,
+    user_role: str = None,
+    target_entity: str = None,
+    target_id: str = None,
+    details: str = None,
+) -> int | None:
+    """Record a user action (UPLOAD_FILE, DELETE_BATCH, LOGIN, LOGOUT, UPDATE_FACTOR, EXPORT_REPORT, etc.) in user_activity_logs."""
+    if not user_email or not action_type:
+        return None
+    ensure_user_activity_logs_table()
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO user_activity_logs
+                    (user_email, user_role, action_type, target_entity, target_id, details)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING log_id;
+                """,
+                (
+                    str(user_email).strip(),
+                    str(user_role).strip() if user_role else None,
+                    str(action_type).strip().upper(),
+                    str(target_entity).strip() if target_entity else None,
+                    str(target_id).strip() if target_id is not None else None,
+                    str(details).strip() if details else None,
+                ),
+            )
+            log_id = cur.fetchone()[0]
+        conn.commit()
+        return int(log_id)
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def fetch_user_activity_logs(user_email: str = None, is_admin: bool = True, limit: int = 300) -> pd.DataFrame:
+    """Fetch user_activity_logs (all users for Admin, or own actions for Employee)."""
+    ensure_user_activity_logs_table()
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            if not is_admin and user_email:
+                cur.execute(
+                    """
+                    SELECT log_id, user_email, user_role, action_type,
+                           target_entity, target_id, details, created_at
+                    FROM user_activity_logs
+                    WHERE user_email = %s
+                    ORDER BY created_at DESC, log_id DESC
+                    LIMIT %s;
+                    """,
+                    (user_email, int(limit)),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT log_id, user_email, user_role, action_type,
+                           target_entity, target_id, details, created_at
+                    FROM user_activity_logs
+                    ORDER BY created_at DESC, log_id DESC
+                    LIMIT %s;
+                    """,
+                    (int(limit),),
+                )
             rows = cur.fetchall()
             cols = [desc[0] for desc in cur.description]
         return pd.DataFrame(rows, columns=cols)

@@ -8,6 +8,7 @@ from app.services.auth_service import (
     register_user,
     revoke_access_token,
 )
+from app.services.db_service import log_user_activity
 
 router = APIRouter(prefix="/auth", tags=["1. Authentication"])
 
@@ -19,6 +20,14 @@ def signup(payload: SignUpRequest):
     if not ok:
         raise HTTPException(status_code=400, detail=result)
     token = create_access_token(result)
+    log_user_activity(
+        user_email=result["email"],
+        action_type="SIGNUP",
+        user_role=result.get("role", "employee"),
+        target_entity="user",
+        target_id=str(result["user_id"]),
+        details=f"Registered account ({result.get('department') or 'General'})",
+    )
     return {
         "message": "Account created successfully",
         "access_token": token,
@@ -35,6 +44,14 @@ def login(payload: LoginRequest):
     if not ok:
         raise HTTPException(status_code=401, detail=result)
     token = create_access_token(result)
+    log_user_activity(
+        user_email=result["email"],
+        action_type="LOGIN",
+        user_role=result.get("role", "employee"),
+        target_entity="user",
+        target_id=str(result["user_id"]),
+        details="Signed in to Scope 3 ESG Platform",
+    )
     return {
         "message": "Login successful",
         "access_token": token,
@@ -58,4 +75,12 @@ def logout(
     """Revoke the caller's active JWT Bearer token so it can no longer be used on any page or endpoint."""
     if creds and creds.credentials:
         revoke_access_token(creds.credentials)
+    log_user_activity(
+        user_email=current_user["email"],
+        action_type="LOGOUT",
+        user_role=current_user.get("role"),
+        target_entity="user",
+        target_id=str(current_user.get("user_id") or ""),
+        details="Signed out and revoked active JWT session",
+    )
     return {"message": "Logged out and JWT token revoked", "email": current_user["email"]}

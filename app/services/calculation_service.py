@@ -341,6 +341,8 @@ def _insert_single_activity(
     pre_formula_note: str | None = None,
     sent_to_gemini: bool = False,
     original_unit: str | None = None,
+    filename: str | None = None,
+    ingested_by_user: str | None = None,
 ) -> tuple[bool, float, dict]:
     """Insert one standardized_activity + calculated_emission (or route to Review List) and return audit row."""
     factor_info = factor_master.get(norm_key) if norm_key else None
@@ -375,19 +377,22 @@ def _insert_single_activity(
     else:
         calc_formula = f"Not calculated — {review_reason}"
 
+    orig_u_final = original_unit or std_unit or "—"
+    resolved_scope = factor_info["scope_category"] if factor_info else scope_num
+
     cur.execute(
         """
         INSERT INTO standardized_activities
             (batch_id, detected_category, confidence_score, status, activity_type,
              date_occurred, department, employee_or_entity, raw_payload,
-             standard_value, standard_unit, math_column, calculation_formula,
-             sent_to_gemini, review_reason)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s)
+             original_unit, standard_value, standard_unit, math_column,
+             calculation_formula, sent_to_gemini, review_reason)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s)
         RETURNING activity_id;
         """,
         (
             batch_id,
-            factor_info["scope_category"] if factor_info else scope_num,
+            resolved_scope,
             float(confidence_score or 0.0),
             status,
             act_type_to_save,
@@ -395,6 +400,7 @@ def _insert_single_activity(
             dept,
             emp,
             json.dumps(payload_dict),
+            orig_u_final,
             std_val,
             std_unit,
             math_column,
@@ -408,12 +414,12 @@ def _insert_single_activity(
     record_summary = {
         "activity_id": int(activity_id),
         "status": status,
-        "scope_category": factor_info["scope_category"] if factor_info else scope_num,
+        "scope_category": resolved_scope,
         "activity_type": act_type_to_save,
         "raw_activity": fallback_label or act_type_to_save,
         "employee_or_entity": emp,
         "math_column": math_column or "—",
-        "original_unit": original_unit or std_unit or "—",
+        "original_unit": orig_u_final,
         "standard_value": float(std_val) if std_val is not None else None,
         "standard_unit": std_unit,
         "factor_id": factor_info["factor_id"] if (status == "calculated" and factor_info) else None,
@@ -435,6 +441,48 @@ def _insert_single_activity(
             """,
             (activity_id, factor_info["factor_id"], co2_kg, co2_tonnes),
         )
+
+    # Populate flattened UI-ready calculated_outcomes table
+    cur.execute(
+        """
+        INSERT INTO calculated_outcomes (
+            activity_id, batch_id, filename, ingested_by_user, scope_category,
+            status, raw_activity, activity_type, math_column, original_unit,
+            standard_value, standard_unit, factor_id, co2e_factor, factor_unit,
+            factor_used, calculation_formula, total_co2e_kg, total_co2e_tonnes,
+            sent_to_gemini, uncalculated_reason, date_occurred, department, employee_or_entity
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+        """,
+        (
+            activity_id,
+            batch_id,
+            filename,
+            ingested_by_user,
+            resolved_scope,
+            status,
+            fallback_label or act_type_to_save,
+            act_type_to_save,
+            math_column or "—",
+            orig_u_final,
+            std_val,
+            std_unit,
+            factor_info["factor_id"] if (status == "calculated" and factor_info) else None,
+            factor_info["co2e_factor"] if (status == "calculated" and factor_info) else None,
+            factor_info["unit"] if (status == "calculated" and factor_info) else None,
+            factor_display,
+            calc_formula,
+            co2_kg,
+            co2_tonnes,
+            bool(sent_to_gemini),
+            review_reason,
+            iso_date,
+            dept,
+            emp,
+        ),
+    )
+
+    if status == "calculated" and factor_info is not None and co2_kg is not None:
         return True, co2_kg, record_summary
     return False, 0.0, record_summary
 
@@ -496,6 +544,8 @@ def _process_single_dataframe(
     confidence_score: float,
     extracted_by_gemini: bool = False,
     gemini_clf_sample_rows: int = 0,
+    filename: str = None,
+    ingested_by_user: str = None,
 ) -> dict:
     primary_cat = detected_category.split(",")[0].strip() if detected_category else "Unknown"
     col_map_info = map_columns(df, primary_cat)
@@ -704,7 +754,7 @@ def _process_single_dataframe(
                 item["norm_key"], item["fallback_label"], item["std_val"], item["std_unit"],
                 item["unit_err"], None, item["iso_date"], item["dept"], item["emp"],
                 item["payload"], item["math_col"], item["pre_note"], item["sent_to_gemini"],
-                item.get("orig_unit"),
+                item.get("orig_unit"), filename, ingested_by_user,
             )
             output_records.append(rec)
             if rec["sent_to_gemini"]:
@@ -722,7 +772,7 @@ def _process_single_dataframe(
                 item["norm_key"], item["fallback_label"], item["std_val"], item["std_unit"],
                 item["unit_err"], item["key_err"], item["iso_date"], item["dept"], item["emp"],
                 item["payload"], item["math_col"], item["pre_note"], item["sent_to_gemini"],
-                item.get("orig_unit"),
+                item.get("orig_unit"), filename, ingested_by_user,
             )
             output_records.append(rec)
             if rec["sent_to_gemini"]:
@@ -743,7 +793,7 @@ def _process_single_dataframe(
                 hotel_key, f"{hotel_key} (companion stay)", round(nights_num, 4), "room-night",
                 None, None, item["iso_date"], item["dept"], item["emp"], hotel_payload,
                 item["hotel_nights_col"] or "Hotel Nights", None, item["sent_to_gemini"],
-                "room-night",
+                "room-night", filename, ingested_by_user,
             )
             output_records.append(rec_h)
             if rec_h["sent_to_gemini"]:
@@ -783,6 +833,11 @@ def ingest_and_calculate_tables(batch_id: int, tables: list[dict]) -> dict:
     try:
         factor_master = _load_factor_master(conn)
         with conn.cursor() as cur:
+            cur.execute("SELECT filename, ingested_by_user FROM upload_batches WHERE batch_id = %s;", (batch_id,))
+            b_meta = cur.fetchone()
+            b_filename = b_meta[0] if b_meta else None
+            b_user = b_meta[1] if b_meta else None
+
             for t in tables:
                 calc_df = t.get("calc_df") if t.get("calc_df") is not None else t["df"]
                 if calc_df.empty:
@@ -800,6 +855,8 @@ def ingest_and_calculate_tables(batch_id: int, tables: list[dict]) -> dict:
                     confidence_score=t_clf["confidence"],
                     extracted_by_gemini=bool(t.get("extracted_by_gemini", False)),
                     gemini_clf_sample_rows=int(t.get("gemini_clf_sample_rows", 0)),
+                    filename=b_filename,
+                    ingested_by_user=b_user,
                 )
                 if not first_mapping:
                     first_mapping = res["column_mapping"]
@@ -923,6 +980,31 @@ def resolve_review_activity(
                         total_co2e_tonnes = EXCLUDED.total_co2e_tonnes;
                 """,
                 (activity_id, factor_id, co2_kg, co2_tonnes),
+            )
+            fac_used_str = f"#{factor_id} · {act_type} ({co2_factor:.6f} kg/{unit})"
+            cur.execute(
+                """
+                UPDATE calculated_outcomes
+                SET scope_category = %s,
+                    status = 'calculated',
+                    activity_type = %s,
+                    standard_value = %s,
+                    standard_unit = %s,
+                    factor_id = %s,
+                    co2e_factor = %s,
+                    factor_unit = %s,
+                    factor_used = %s,
+                    calculation_formula = %s,
+                    total_co2e_kg = %s,
+                    total_co2e_tonnes = %s,
+                    uncalculated_reason = NULL
+                WHERE activity_id = %s;
+                """,
+                (
+                    scope_cat, act_type, standard_value, unit,
+                    factor_id, co2_factor, unit, fac_used_str,
+                    resolved_formula, co2_kg, co2_tonnes, activity_id,
+                ),
             )
         conn.commit()
         return {"activity_id": activity_id, "factor_id": factor_id, "total_co2e_kg": co2_kg}

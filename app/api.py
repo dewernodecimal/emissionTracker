@@ -1,5 +1,9 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+import psycopg2
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 from app.init_db import init_database
 from app.routes import (
     auth,
@@ -7,6 +11,7 @@ from app.routes import (
     dashboard,
     emissions,
     factors,
+    logs,
     review,
     system,
     uploads,
@@ -28,6 +33,7 @@ tags_metadata = [
     {"name": "6. Dashboard & Analytics", "description": "ESG KPI cards, Scope 3 category breakdown, and recent upload feeds (`/dashboard/*`)."},
     {"name": "7. Emission Factors (Admin)", "description": "Manage EPA/DEFRA Scope 3 conversion factors and governance audit logs (`/factors/*`)."},
     {"name": "8. System & Health", "description": "Service metadata and live PostgreSQL + ML model health checks."},
+    {"name": "9. User Activity Logs", "description": "Audit log of UI and API user actions such as uploads, deletions, logins, factor edits, and exports (`/logs/*`)."},
 ]
 
 app = FastAPI(
@@ -52,4 +58,43 @@ app.include_router(emissions.router)
 app.include_router(review.router)
 app.include_router(dashboard.router)
 app.include_router(factors.router)
+app.include_router(logs.router)
 app.include_router(system.router)
+
+
+# ── Week 7: Structured User-Friendly Error Handlers (No Raw Stack Traces) ──
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    messages = []
+    for err in exc.errors():
+        loc = " -> ".join(str(p) for p in err.get("loc", []) if p != "body")
+        msg = err.get("msg", "Invalid value")
+        messages.append(f"{loc}: {msg}" if loc else msg)
+    friendly = "; ".join(messages) or "Invalid request parameters provided."
+    return JSONResponse(
+        status_code=422,
+        content={"detail": friendly, "error_code": "VALIDATION_ERROR"},
+    )
+
+
+@app.exception_handler(psycopg2.Error)
+@app.exception_handler(SQLAlchemyError)
+async def database_exception_handler(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": "A database error occurred while processing your request. Please verify your input and try again.",
+            "error_code": "DATABASE_ERROR",
+        },
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "An unexpected server error occurred while processing your request. Please check your file or try again.",
+            "error_code": "INTERNAL_SERVER_ERROR",
+        },
+    )
