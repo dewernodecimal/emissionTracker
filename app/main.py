@@ -1600,6 +1600,27 @@ try:
                 if chosen_user != "All Users":
                     df_ulogs = df_ulogs[df_ulogs["user_email"] == chosen_user]
 
+                def _fmt_target(r):
+                    ent = str(r.get("target_entity") or "").strip()
+                    tid = str(r.get("target_id") or "").strip()
+                    labels = {
+                        "user": "User Account",
+                        "upload_batch": "Uploaded File",
+                        "upload_file": "File",
+                        "report": "Report",
+                        "emission_factor": "Emission Factor",
+                        "activity": "Activity Row",
+                        "admin_resource": "Admin Settings",
+                    }
+                    nice = labels.get(ent, ent.replace("_", " ").title() if ent else "—")
+                    if not tid:
+                        return nice
+                    if ent in ("upload_batch", "report"):
+                        return f"{nice} (Batch #{tid})"
+                    if ent == "upload_file":
+                        return f"{nice}: {tid}"
+                    return f"{nice} (#{tid})" if tid.isdigit() else f"{nice} ({tid})"
+
                 display_ulogs = pd.DataFrame({
                     "Log #": df_ulogs["log_id"].apply(lambda x: f"#{x}"),
                     "Timestamp": pd.to_datetime(df_ulogs["created_at"]).dt.strftime("%d %b %Y · %I:%M:%S %p"),
@@ -1608,12 +1629,7 @@ try:
                     "Action": df_ulogs["action_type"],
                     "Status": df_ulogs["status"].fillna("SUCCESS") if "status" in df_ulogs.columns else "SUCCESS",
                     "Source": df_ulogs["source"].fillna("API") if "source" in df_ulogs.columns else "API",
-                    "Target": df_ulogs.apply(
-                        lambda r: f"{r['target_entity']} #{r['target_id']}"
-                        if r.get("target_entity") and r.get("target_id")
-                        else (r.get("target_entity") or "—"),
-                        axis=1,
-                    ),
+                    "Target": df_ulogs.apply(_fmt_target, axis=1),
                     "Details": df_ulogs["details"].fillna("—"),
                 })
                 with f_c4:

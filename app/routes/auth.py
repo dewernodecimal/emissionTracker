@@ -39,9 +39,15 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "local"
 
 
+def _client_source(request: Request) -> str:
+    src = (request.headers.get("x-client-source") or "API").strip().upper()
+    return "UI" if src == "UI" else "API"
+
+
 @router.post("/signup", response_model=TokenResponse, summary="Register Employee Account (With Email Verification & Rate Limit)")
 def signup(payload: SignUpRequest, request: Request):
     """Create a new employee account (rate-limited) and send a 6-digit email verification code."""
+    src = _client_source(request)
     ip = _client_ip(request)
     allowed, limit_msg = check_signup_rate_limit(ip)
     if not allowed:
@@ -53,6 +59,7 @@ def signup(payload: SignUpRequest, request: Request):
             target_id=payload.email,
             details=limit_msg,
             status="DENIED",
+            source=src,
         )
         raise HTTPException(status_code=429, detail=limit_msg)
 
@@ -67,7 +74,7 @@ def signup(payload: SignUpRequest, request: Request):
             target_id=payload.email,
             details=str(result),
             status="FAILED",
-            source="API",
+            source=src,
         )
         raise HTTPException(status_code=400, detail=result)
 
@@ -81,6 +88,7 @@ def signup(payload: SignUpRequest, request: Request):
             target_entity="user",
             target_id=str(result["user_id"]),
             details=f"Created unverified account ({'SMTP sent' if sent_smtp else 'local verification'})",
+            source=src,
         )
         return {
             "message": (
@@ -172,6 +180,7 @@ def resend_email_code(payload: ResendVerificationRequest, request: Request):
 @router.post("/login", response_model=TokenResponse, summary="Authenticate & Issue Access + Refresh Tokens")
 def login(payload: LoginRequest, request: Request):
     """Verify credentials (rate-limited, bcrypt) and return a 30-min access JWT + 8-hour encrypted refresh token."""
+    src = _client_source(request)
     ip = _client_ip(request)
     allowed, limit_msg = check_login_rate_limit(payload.email, ip)
     if not allowed:
@@ -182,6 +191,7 @@ def login(payload: LoginRequest, request: Request):
             target_id=payload.email,
             details=limit_msg,
             status="DENIED",
+            source=src,
         )
         raise HTTPException(status_code=429, detail=limit_msg)
 
@@ -196,7 +206,7 @@ def login(payload: LoginRequest, request: Request):
             target_id=payload.email,
             details=str(result),
             status="FAILED",
-            source="API",
+            source=src,
         )
         raise HTTPException(status_code=401, detail=result)
 
@@ -209,6 +219,7 @@ def login(payload: LoginRequest, request: Request):
         target_entity="user",
         target_id=str(result["user_id"]),
         details="Signed in to Scope 3 ESG Platform",
+        source=src,
     )
     return {
         "message": "Login successful",

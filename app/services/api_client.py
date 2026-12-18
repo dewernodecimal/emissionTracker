@@ -63,7 +63,7 @@ def _request(
     timeout: float = 90.0,
 ) -> Any:
     global _live_skip_until
-    headers = {}
+    headers = {"X-Client-Source": "UI"}
     if jwt_token:
         headers["Authorization"] = f"Bearer {jwt_token}"
 
