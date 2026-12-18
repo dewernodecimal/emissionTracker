@@ -9,20 +9,18 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import streamlit as st
 import pandas as pd
 import altair as alt
-from app.config import MAX_FILE_SIZE_MB, MAX_FILE_SIZE_BYTES
+from app.config import GEMINI_DATA_SHARING_ENABLED, MAX_FILE_SIZE_MB, MAX_FILE_SIZE_BYTES
 from app.init_db import init_database
-from app.services.auth_service import (
-    ensure_default_admin,
-    store_session_token,
-    get_session_token,
-    revoke_session,
-)
+from app.logger import get_logger, make_error_ref
 from app.services.api_client import (
     JWTAuthError,
     APIPermissionError,
     APIRequestError,
     api_login,
     api_signup,
+    api_verify_email,
+    api_resend_verification,
+    api_refresh_session,
     api_validate_me,
     api_logout,
     api_get_dashboard_kpis,
@@ -35,12 +33,17 @@ from app.services.api_client import (
     api_list_emissions,
     api_list_outcomes,
     api_get_emission_detail,
+    api_list_review_items,
+    api_resolve_review_item,
+    api_delete_review_item,
     api_list_factors,
     api_update_factor,
     api_list_factor_logs,
     api_list_user_logs,
     api_log_ui_event,
 )
+
+_ui_log = get_logger("ui")
 
 init_database()
 
@@ -374,20 +377,22 @@ def render_header(eyebrow: str, title: str, subtitle: str):
     )
 
 
-def _complete_jwt_login(access_token: str):
-    """Store ONLY the signed JWT access_token in session_state (no raw user dict cache)."""
+def _complete_jwt_login(access_token: str, refresh_token: str | None = None):
+    """Store access_token and refresh_token strictly in server-side session_state (never in URL query params)."""
     st.session_state["jwt_token"] = access_token
+    if refresh_token:
+        st.session_state["refresh_token"] = refresh_token
     st.session_state.pop("auth_error_notice", None)
+    st.session_state.pop("pending_verification_email", None)
+    st.session_state.pop("dev_verification_hint", None)
     st.query_params.clear()
-    st.query_params["sid"] = store_session_token(access_token)
     st.rerun()
 
 
-def _invalidate_jwt_and_redirect(notice: str = "Your 30-minute JWT session expired or was revoked. Please sign in again."):
+def _invalidate_jwt_and_redirect(notice: str = "Your session expired or was revoked. Please sign in again."):
     """Clear invalid/expired JWT state and force re-authentication."""
-    if "sid" in st.query_params:
-        revoke_session(st.query_params["sid"])
     st.session_state.pop("jwt_token", None)
+    st.session_state.pop("refresh_token", None)
     st.session_state.pop("session_upload_cards", None)
     st.session_state.pop("processed_upload_keys", None)
     st.query_params.clear()
@@ -395,9 +400,8 @@ def _invalidate_jwt_and_redirect(notice: str = "Your 30-minute JWT session expir
     st.rerun()
 
 
-# ── Authentication Page (Issues JWT via FastAPI POST /auth/login & POST /auth/signup) ──
+# ── Authentication Page (Login, Sign Up & Email Verification via FastAPI) ──
 def show_auth_page():
-    ensure_default_admin()
     inject_platform_css(is_auth=True)
 
     notice = st.session_state.pop("auth_error_notice", None)
@@ -421,13 +425,49 @@ def show_auth_page():
             <div class="esg-bullet"><div class="esg-dot"></div><div>Automatically classify Scope 3 Categories 5 (Waste), 6 (Business Travel), and 7 (Employee Commuting).</div></div>
             <div class="esg-bullet"><div class="esg-dot"></div><div>Visualize sustainability KPIs and emission factor coverage through analytical dashboards.</div></div>
             <div class="esg-bullet"><div class="esg-dot"></div><div>Maintain standardized emission factors aligned with EPA GHG Hub, UK DEFRA, and EPA WARM repositories.</div></div>
-            <div class="esg-bullet"><div class="esg-dot"></div><div>Enforce signed JWT Bearer authentication and role-based access across every page and API action.</div></div>
+            <div class="esg-bullet"><div class="esg-dot"></div><div>Enforce signed JWT Bearer authentication, email verification, and role-based access across every action.</div></div>
             """,
             unsafe_allow_html=True,
         )
 
     with right_col:
         with st.container(border=True):
+            pending_email = st.session_state.get("pending_verification_email")
+            if pending_email:
+                st.markdown("#### Verify Your Email Address")
+                st.caption(f"Enter the 6-digit verification code sent to **{pending_email}**.")
+                dev_hint = st.session_state.get("dev_verification_hint")
+                if dev_hint:
+                    st.info(f"Local Dev Mode (SMTP not configured) — Verification Code: **`{dev_hint}`**")
+
+                with st.form("verify_email_form"):
+                    otp_code = st.text_input("6-Digit Verification Code *", max_chars=6, placeholder="123456")
+                    v_sub = st.form_submit_button("Verify & Activate Account", type="primary", use_container_width=True)
+                    if v_sub:
+                        try:
+                            v_resp = api_verify_email(pending_email, otp_code.strip())
+                            _complete_jwt_login(v_resp["access_token"], v_resp.get("refresh_token"))
+                        except (JWTAuthError, APIRequestError) as err:
+                            st.error(str(err))
+
+                vc1, vc2 = st.columns(2)
+                with vc1:
+                    if st.button("Resend Code", use_container_width=True):
+                        try:
+                            r_resp = api_resend_verification(pending_email)
+                            if r_resp.get("dev_verification_code"):
+                                st.session_state["dev_verification_hint"] = r_resp["dev_verification_code"]
+                            st.success("A new verification code has been issued.")
+                            st.rerun()
+                        except APIRequestError as err:
+                            st.error(str(err))
+                with vc2:
+                    if st.button("Back to Login", use_container_width=True):
+                        st.session_state.pop("pending_verification_email", None)
+                        st.session_state.pop("dev_verification_hint", None)
+                        st.rerun()
+                return
+
             login_tab, signup_tab = st.tabs(["Login", "Sign Up"])
 
             with login_tab:
@@ -441,9 +481,13 @@ def show_auth_page():
                         else:
                             try:
                                 auth_resp = api_login(email, password)
-                                _complete_jwt_login(auth_resp["access_token"])
+                                _complete_jwt_login(auth_resp["access_token"], auth_resp.get("refresh_token"))
                             except (JWTAuthError, APIRequestError) as err:
-                                st.error(str(err))
+                                err_txt = str(err)
+                                st.error(err_txt)
+                                if "verification required" in err_txt.lower():
+                                    st.session_state["pending_verification_email"] = email.strip().lower()
+                                    st.rerun()
 
             with signup_tab:
                 with st.form("signup_form"):
@@ -455,7 +499,7 @@ def show_auth_page():
                     email = st.text_input("Work Email *", placeholder="john.smith@gmail.com")
                     c_pw1, c_pw2 = st.columns(2)
                     with c_pw1:
-                        password = st.text_input("Password *", type="password", placeholder="Min. 6 characters")
+                        password = st.text_input("Password *", type="password", placeholder="Min. 8 characters")
                     with c_pw2:
                         confirm_pw = st.text_input("Confirm Password *", type="password", placeholder="Re-enter password")
                     submitted = st.form_submit_button("Create Account", use_container_width=True, type="primary")
@@ -466,7 +510,12 @@ def show_auth_page():
                         else:
                             try:
                                 auth_resp = api_signup(full_name, email, password)
-                                _complete_jwt_login(auth_resp["access_token"])
+                                if auth_resp.get("verification_required"):
+                                    st.session_state["pending_verification_email"] = auth_resp.get("email") or email.strip().lower()
+                                    st.session_state["dev_verification_hint"] = auth_resp.get("dev_verification_code")
+                                    st.rerun()
+                                else:
+                                    _complete_jwt_login(auth_resp["access_token"], auth_resp.get("refresh_token"))
                             except (JWTAuthError, APIRequestError) as err:
                                 st.error(str(err))
 
@@ -670,6 +719,73 @@ def show_activity_details(jwt_token: str, activity_id: int):
     st.json(row.get("raw_payload") or {})
 
 
+@st.dialog("Resolve Uncalculated / Unknown Row", width="large")
+def show_review_resolution_dialog(jwt_token: str, row: dict):
+    sent_gem_str = "True" if bool(row.get("sent_to_gemini")) else "False"
+    st.markdown(
+        f"**Activity #{row['activity_id']}** from `{row.get('filename') or '—'}` (Batch #{row['batch_id']})  ·  "
+        f"**Math Column:** `{row.get('math_column') or '—'}`  ·  **Sent to Gemini:** `{sent_gem_str}`"
+    )
+    st.warning(f"Why it needs review: {row.get('review_reason') or 'Unmapped factor or category'}")
+    st.markdown("**Original Row Data:**")
+    st.json(row.get("raw_payload") or {})
+
+    try:
+        factors_list = api_list_factors(jwt_token)
+    except JWTAuthError as err:
+        _invalidate_jwt_and_redirect(str(err))
+        return
+    except APIRequestError as err:
+        st.error(str(err))
+        return
+
+    if factors_list:
+        df_fac = pd.DataFrame(factors_list)
+        row_cat = row.get("detected_category")
+        if pd.notna(row_cat) and row_cat in (5, 6, 7):
+            df_fac["_match"] = (df_fac["scope_category"] != int(row_cat)).astype(int)
+            df_fac = df_fac.sort_values(["_match", "scope_category", "activity_type"])
+
+        st.divider()
+        st.markdown("##### Assign Emission Factor & Calculate CO₂e")
+        with st.form(f"resolve_review_form_{row['activity_id']}"):
+            fac_opts = {
+                f"#{r['factor_id']} · Cat {r['scope_category']} · {str(r['activity_type']).replace('_', ' ').title()} ({float(r['co2e_factor']):.6f} kg/{r['unit']})": int(r["factor_id"])
+                for _, r in df_fac.iterrows()
+            }
+            chosen_label = st.selectbox("Select Matching Emission Factor", list(fac_opts.keys()))
+            default_val = (
+                float(row["standard_value"])
+                if pd.notna(row.get("standard_value")) and row.get("standard_value") is not None and float(row["standard_value"]) >= 0
+                else 0.0
+            )
+            std_val = st.number_input("Standardized Value (in factor's unit)", min_value=0.0, value=default_val, format="%.4f")
+            c_sub, c_dis = st.columns([2, 1])
+            with c_sub:
+                approve_clicked = st.form_submit_button("Approve & Calculate CO₂e", type="primary", use_container_width=True)
+            with c_dis:
+                dismiss_clicked = st.form_submit_button("Dismiss Invalid Row", type="secondary", use_container_width=True)
+
+            if approve_clicked:
+                try:
+                    api_resolve_review_item(jwt_token, int(row["activity_id"]), fac_opts[chosen_label], std_val)
+                    st.success("Row calculated and promoted to Calculated Outcomes!")
+                    st.rerun()
+                except JWTAuthError as err:
+                    _invalidate_jwt_and_redirect(str(err))
+                except (APIPermissionError, APIRequestError) as err:
+                    st.error(str(err))
+            elif dismiss_clicked:
+                try:
+                    api_delete_review_item(jwt_token, int(row["activity_id"]))
+                    st.success("Row dismissed and removed.")
+                    st.rerun()
+                except JWTAuthError as err:
+                    _invalidate_jwt_and_redirect(str(err))
+                except (APIPermissionError, APIRequestError) as err:
+                    st.error(str(err))
+
+
 # ── Dashboard View (100% JWT API Driven) ──
 def show_dashboard(jwt_token: str):
     kpis = api_get_dashboard_kpis(jwt_token)
@@ -811,35 +927,60 @@ def show_dashboard(jwt_token: str):
                     )
 
 
-# ── Strict Per-Page / Per-Rerun JWT Validation Gate ──
-if "token" in st.query_params:
+# ── Strict Per-Page / Per-Rerun JWT Validation & Sliding Refresh Gate (Never Uses URL Query Params) ──
+if "token" in st.query_params or "sid" in st.query_params:
     st.query_params.clear()
 
-if "jwt_token" not in st.session_state and "sid" in st.query_params:
-    recovered_token = get_session_token(st.query_params["sid"])
-    if recovered_token:
-        st.session_state["jwt_token"] = recovered_token
-    else:
-        st.query_params.clear()
-        st.session_state["auth_error_notice"] = "Your 30-minute JWT session expired. Please sign in again."
-
 jwt_token = st.session_state.get("jwt_token")
+refresh_token = st.session_state.get("refresh_token")
+
+if not jwt_token and refresh_token:
+    try:
+        refreshed = api_refresh_session(refresh_token)
+        jwt_token = refreshed["access_token"]
+        refresh_token = refreshed.get("refresh_token")
+        st.session_state["jwt_token"] = jwt_token
+        st.session_state["refresh_token"] = refresh_token
+    except (JWTAuthError, APIRequestError):
+        st.session_state.pop("refresh_token", None)
+
 if not jwt_token:
     show_auth_page()
     st.stop()
 
-# Re-validate the active JWT signature, 30-min exp, revocation blacklist, and DB user on EVERY page switch / rerun
 try:
     user = api_validate_me(jwt_token)
 except JWTAuthError:
-    _invalidate_jwt_and_redirect("Your 30-minute JWT token expired or was invalidated. Please sign in again.")
-    st.stop()
+    if refresh_token:
+        try:
+            refreshed = api_refresh_session(refresh_token)
+            jwt_token = refreshed["access_token"]
+            refresh_token = refreshed.get("refresh_token")
+            st.session_state["jwt_token"] = jwt_token
+            st.session_state["refresh_token"] = refresh_token
+            user = api_validate_me(jwt_token)
+        except (JWTAuthError, APIRequestError):
+            _invalidate_jwt_and_redirect("Your session expired or was invalidated. Please sign in again.")
+            st.stop()
+    else:
+        _invalidate_jwt_and_redirect("Your session expired or was invalidated. Please sign in again.")
+        st.stop()
+
+# Proactively rotate access token when within 10 minutes of expiry so active users never drop mid-task
+exp_epoch = user.get("exp")
+if exp_epoch and refresh_token and (exp_epoch - time.time()) < 600:
+    try:
+        refreshed = api_refresh_session(refresh_token)
+        jwt_token = refreshed["access_token"]
+        refresh_token = refreshed.get("refresh_token")
+        st.session_state["jwt_token"] = jwt_token
+        st.session_state["refresh_token"] = refresh_token
+        user = refreshed.get("user") or user
+    except (JWTAuthError, APIRequestError):
+        pass
 
 inject_platform_css(is_auth=False)
 is_admin = user.get("role") == "admin"
-
-exp_epoch = user.get("exp")
-mins_remaining = max(0, int((exp_epoch - time.time()) // 60)) if exp_epoch else 30
 
 with st.sidebar:
     st.markdown(
@@ -873,14 +1014,14 @@ with st.sidebar:
         ("Data & Emissions", [
             ("Upload & Classify", ":material/cloud_upload:"),
             ("Emissions Ledger", ":material/folder_open:"),
-            ("Activity Logs", ":material/receipt_long:"),
         ]),
     ]
     if is_admin:
         nav_groups.append((
-            "Governance & Factors", [
+            "Governance & Audit", [
                 ("Emission Factors", ":material/tune:"),
                 ("Factor Change Logs", ":material/history:"),
+                ("User Activity Logs", ":material/receipt_long:"),
             ]
         ))
 
@@ -908,12 +1049,11 @@ with st.sidebar:
     st.markdown("<div class='nav-group-divider'></div>", unsafe_allow_html=True)
     if st.button("Sign Out", icon=":material/logout:", type="secondary", use_container_width=True):
         try:
-            api_logout(jwt_token)
+            api_logout(jwt_token, st.session_state.get("refresh_token"))
         except Exception:
             pass
-        if "sid" in st.query_params:
-            revoke_session(st.query_params["sid"])
         st.session_state.pop("jwt_token", None)
+        st.session_state.pop("refresh_token", None)
         st.session_state.pop("current_page", None)
         st.session_state.pop("session_upload_cards", None)
         st.session_state.pop("processed_upload_keys", None)
@@ -939,6 +1079,19 @@ try:
                 type=["csv", "xlsx", "xls", "docx"],
                 accept_multiple_files=True,
             )
+            opt_c1, opt_c2 = st.columns(2)
+            with opt_c1:
+                allow_gemini_opt = st.toggle(
+                    "Allow Gemini AI Fallback (PII Masked)",
+                    value=bool(GEMINI_DATA_SHARING_ENABLED),
+                    help="Personal names, emails, employee IDs, and departments are automatically redacted before any fallback sample is sent to Gemini.",
+                )
+            with opt_c2:
+                allow_dup_opt = st.toggle(
+                    "Allow Re-Uploading Duplicate Files",
+                    value=False,
+                    help="By default, identical files (matched by SHA-256) are blocked to prevent double-counting emissions.",
+                )
 
         session_cards = st.session_state.setdefault("session_upload_cards", [])
         seen_keys = st.session_state.setdefault("processed_upload_keys", set())
@@ -970,7 +1123,13 @@ try:
                     file_bytes = file.getvalue()
                     with st.spinner(f"Ingesting '{file.name}' via JWT API (extraction, classification, column mapping & CO₂e calculation)..."):
                         try:
-                            ingest_resp = api_ingest_file(jwt_token, file.name, file_bytes)
+                            ingest_resp = api_ingest_file(
+                                jwt_token,
+                                file.name,
+                                file_bytes,
+                                allow_duplicate=allow_dup_opt,
+                                allow_gemini=allow_gemini_opt,
+                            )
                             card_payload = {
                                 "upload_key": upload_key,
                                 "filename": file.name,
@@ -987,7 +1146,15 @@ try:
                                     "has_table": False,
                                     "message": str(err),
                                 }
+                            elif err.status_code == 409:
+                                seen_keys.add(upload_key)
+                                st.warning(
+                                    f"Duplicate upload blocked for '{file.name}': {err} "
+                                    "(Enable 'Allow Re-Uploading Duplicate Files' above only if intentional.)"
+                                )
+                                continue
                             else:
+                                seen_keys.add(upload_key)
                                 st.error(f"Could not process '{file.name}': {err}")
                                 continue
 
@@ -1268,13 +1435,16 @@ try:
         render_header(
             "Data & Emissions Ledger",
             "Emissions Ledger",
-            "Read directly from the standardized Calculated Outcomes table and manage uploaded file batches.",
+            "Read directly from Calculated Outcomes, resolve uncalculated / Unknown rows, and manage uploaded file batches.",
         )
         outcomes_list = api_list_outcomes(jwt_token)
+        review_list = api_list_review_items(jwt_token)
         batches_list = api_list_batches(jwt_token)
 
-        tab_outcomes, tab_batches = st.tabs([
+        rev_tab_title = f"Needs Review ({len(review_list)})" if review_list else "Needs Review"
+        tab_outcomes, tab_review, tab_batches = st.tabs([
             "Calculated Outcomes",
+            rev_tab_title,
             "Uploaded Files",
         ])
 
@@ -1316,9 +1486,47 @@ try:
                             show_activity_details(jwt_token, int(sel_row["activity_id"]))
                         else:
                             st.warning(
-                                f"Row #{int(sel_row['activity_id'])} was not calculated: "
-                                f"{sel_row.get('uncalculated_reason') or sel_row.get('calculation_formula')}"
+                                f"Row #{int(sel_row['activity_id'])} is pending review: "
+                                f"{sel_row.get('uncalculated_reason') or sel_row.get('calculation_formula')} "
+                                "(Open the 'Needs Review' tab to assign an emission factor.)"
                             )
+
+        with tab_review:
+            df_rev = pd.DataFrame(review_list)
+            with st.container(border=True):
+                if df_rev.empty:
+                    st.success("All uploaded rows are calculated — no unmapped or Unknown items pending review.")
+                else:
+                    st.caption("Select any row below (including files classified as 'Unknown') to assign an official emission factor and calculate CO₂e.")
+                    display_rev = pd.DataFrame({
+                        "Activity #": df_rev["activity_id"].apply(lambda x: f"#{x}"),
+                        "Batch #": df_rev["batch_id"].apply(lambda x: f"#{x}"),
+                        "File Name": df_rev["filename"].fillna("—"),
+                        "Raw Activity": df_rev["activity_type"].fillna("—"),
+                        "Math Column": df_rev["math_column"].fillna("—") if "math_column" in df_rev.columns else "—",
+                        "Converted Value": df_rev.apply(
+                            lambda r: f"{float(r['standard_value']):,.2f} {r['standard_unit'] or ''}"
+                            if pd.notna(r.get("standard_value")) and r.get("standard_value") is not None
+                            else "—",
+                            axis=1,
+                        ),
+                        "Reason": df_rev["review_reason"].fillna("—"),
+                        "Sent to Gemini": (
+                            df_rev["sent_to_gemini"].apply(lambda b: "True" if bool(b) else "False")
+                            if "sent_to_gemini" in df_rev.columns
+                            else "False"
+                        ),
+                    })
+                    event_r = st.dataframe(
+                        display_rev,
+                        use_container_width=True,
+                        hide_index=True,
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key="tbl_needs_review",
+                    )
+                    if event_r.selection.rows:
+                        show_review_resolution_dialog(jwt_token, df_rev.iloc[event_r.selection.rows[0]].to_dict())
 
         with tab_batches:
             df_batches = pd.DataFrame(batches_list)
@@ -1348,14 +1556,26 @@ try:
                     if event_b.selection.rows:
                         show_batch_details(jwt_token, df_batches.iloc[event_b.selection.rows[0]].to_dict())
 
-    elif page == "Activity Logs":
+    elif page == "User Activity Logs" and is_admin:
         render_header(
-            "Audit & Governance",
+            "Governance & Audit",
             "User Activity Logs",
-            "Chronological audit log of user actions and failures across the UI and API (logins, signups, uploads, updates, deletions, exports, and denied access).",
+            "Admin-only chronological audit trail of all user actions, uploads, updates, deletions, exports, and failed/denied attempts across the platform.",
         )
         user_logs = api_list_user_logs(jwt_token, limit=500)
         df_ulogs = pd.DataFrame(user_logs)
+        if not df_ulogs.empty:
+            total_cnt = len(df_ulogs)
+            ok_cnt = int((df_ulogs["status"] == "SUCCESS").sum()) if "status" in df_ulogs.columns else total_cnt
+            fail_cnt = int((df_ulogs["status"] == "FAILED").sum()) if "status" in df_ulogs.columns else 0
+            den_cnt = int((df_ulogs["status"] == "DENIED").sum()) if "status" in df_ulogs.columns else 0
+            lc1, lc2, lc3, lc4 = st.columns(4)
+            lc1.metric("Total Events", total_cnt)
+            lc2.metric("Successful", ok_cnt)
+            lc3.metric("Failed / Errors", fail_cnt)
+            lc4.metric("Access Denied", den_cnt)
+            st.write("")
+
         with st.container(border=True):
             if df_ulogs.empty:
                 st.info("No user activity logs recorded yet.")
@@ -1382,6 +1602,7 @@ try:
 
                 display_ulogs = pd.DataFrame({
                     "Log #": df_ulogs["log_id"].apply(lambda x: f"#{x}"),
+                    "Timestamp": pd.to_datetime(df_ulogs["created_at"]).dt.strftime("%d %b %Y · %I:%M:%S %p"),
                     "User": df_ulogs["user_email"],
                     "Role": df_ulogs["user_role"].fillna("—").str.title(),
                     "Action": df_ulogs["action_type"],
@@ -1394,7 +1615,6 @@ try:
                         axis=1,
                     ),
                     "Details": df_ulogs["details"].fillna("—"),
-                    "Timestamp": pd.to_datetime(df_ulogs["created_at"]).dt.strftime("%d %b %Y · %I:%M:%S %p"),
                 })
                 with f_c4:
                     st.write("")
@@ -1457,8 +1677,11 @@ try:
                     reason = st.text_input("Reason for Change", placeholder="e.g. Updated to EPA 2025 Hub revision")
                     if st.form_submit_button("Update Factor", type="primary"):
                         try:
-                            api_update_factor(jwt_token, factor_options[selected_label], new_val, reason)
-                            st.success("Emission factor updated via Admin JWT API and logged.")
+                            upd_resp = api_update_factor(jwt_token, factor_options[selected_label], new_val, reason)
+                            recalc_n = int(upd_resp.get("recalculated_rows", 0))
+                            st.success(
+                                f"Emission factor updated and {recalc_n} historical row(s) recalculated automatically."
+                            )
                             st.rerun()
                         except APIPermissionError as err:
                             st.error(str(err))
@@ -1469,7 +1692,7 @@ try:
         render_header(
             "Governance & Audit",
             "Emission Factor Change Logs",
-            "Audit trail of administrator updates to Scope 3 emission factors.",
+            "Audit trail of administrator updates to Scope 3 emission factors and automatic historical recalculations.",
         )
         logs_list = api_list_factor_logs(jwt_token)
         df_logs = pd.DataFrame(logs_list)
@@ -1483,6 +1706,11 @@ try:
                     "Activity Type": df_logs["activity_type"].astype(str).str.replace("_", " ").str.title(),
                     "Previous Value": df_logs["old_factor"].apply(lambda v: f"{float(v):.6f} kg"),
                     "Updated Value": df_logs["new_factor"].apply(lambda v: f"{float(v):.6f} kg"),
+                    "Recalculated Rows": (
+                        df_logs["recalculated_rows"].fillna(0).astype(int)
+                        if "recalculated_rows" in df_logs.columns
+                        else 0
+                    ),
                     "Updated By": df_logs["changed_by"],
                     "Justification": df_logs["reason"].fillna("—"),
                     "Updated On": pd.to_datetime(df_logs["changed_at"]).dt.strftime("%d %b %Y · %I:%M %p"),
@@ -1495,5 +1723,7 @@ except APIPermissionError as perm_err:
     st.error(f"Access Denied: {perm_err}")
 except APIRequestError as req_err:
     st.error(f"Request Error: {req_err}")
-except Exception as unexpected_err:
-    st.error(f"Something went wrong while loading this view: {unexpected_err}")
+except Exception:
+    err_ref = make_error_ref()
+    _ui_log.exception("Unhandled Streamlit UI error [%s]", err_ref)
+    st.error(f"Something went wrong while loading this view (Ref: {err_ref}). Please refresh or try again.")

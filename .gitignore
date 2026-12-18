@@ -4,7 +4,25 @@ venv/
 test_data/
 __pycache__/
 *.pyc
+.pytest_cache/
 *.db
-*.xlsx
-*.xls
-*.docx
+logs/
+backups/
+
+# Temporary Office lock files
+~$*.xlsx
+~$*.xls
+~$*.docx
+
+# Ignore ad-hoc Office exports at repo root, but ALLOW committed sample & test fixtures
+/*.xlsx
+/*.xls
+/*.docx
+!tests/fixtures/
+!tests/fixtures/*.xlsx
+!tests/fixtures/*.xls
+!tests/fixtures/*.docx
+!sample_data/
+!sample_data/*.xlsx
+!sample_data/*.xls
+!sample_data/*.docx

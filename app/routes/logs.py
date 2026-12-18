@@ -16,22 +16,24 @@ class UIEventLogRequest(BaseModel):
     details: Optional[str] = Field(None, max_length=500, examples=["Exported DOCX output table for test_10.xlsx"])
 
 
-@router.get("", summary="List User Activity Logs")
+@router.get("", summary="List User Activity Logs (SQL Filtered)")
 def list_user_activity_logs(
     action_type: Optional[str] = Query(None, description="Optional filter by action_type (e.g. UPLOAD_FILE, DELETE_BATCH, LOGIN)"),
     status: Optional[str] = Query(None, description="Optional filter by status: SUCCESS, FAILED, or DENIED"),
     limit: int = Query(200, ge=1, le=1000, description="Maximum log entries to return"),
     current_user: dict = Depends(get_current_user),
 ):
-    """Return UI and API user activity logs (all users for Admin, own actions for Employee)."""
+    """Return UI and API user activity logs using SQL WHERE + LIMIT pushdown."""
     is_admin = current_user.get("role") == "admin"
-    df = fetch_user_activity_logs(user_email=current_user["email"], is_admin=is_admin, limit=limit)
+    df = fetch_user_activity_logs(
+        user_email=current_user["email"],
+        is_admin=is_admin,
+        action_type=action_type,
+        status=status,
+        limit=limit,
+    )
     if df.empty:
         return []
-    if action_type:
-        df = df[df["action_type"].astype(str).str.upper() == action_type.strip().upper()]
-    if status:
-        df = df[df["status"].astype(str).str.upper() == status.strip().upper()]
     out = []
     for _, r in df.iterrows():
         ts = r["created_at"]
@@ -55,7 +57,7 @@ def record_ui_event(
     payload: UIEventLogRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    """Record a client-side UI interaction (such as CSV/DOCX report export or client-side validation error) in user_activity_logs."""
+    """Record a client-side UI interaction in user_activity_logs."""
     log_id = log_user_activity(
         user_email=current_user["email"],
         action_type=payload.action_type,

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from app.database import get_connection
 from app.routes.deps import get_current_user, require_admin
 from app.schemas import EmissionFactorOut, UpdateFactorRequest
-from app.services.db_service import fetch_factor_change_logs, log_user_activity, update_emission_factor
+from app.services.db_service import fetch_emission_factors, fetch_factor_change_logs, log_user_activity, update_emission_factor
 
 router = APIRouter(prefix="/factors", tags=["7. Emission Factors (Admin)"])
 
@@ -15,46 +15,30 @@ def list_emission_factors(
     current_user: dict = Depends(get_current_user),
 ):
     """Return seeded EPA GHG Hub, UK DEFRA & EPA WARM Scope 3 emission factors from PostgreSQL."""
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            query = """
-                SELECT ef.factor_id, ds.source_name, ds.version_year, ds.url,
-                       ef.scope_category, ef.category_name, ef.activity_type,
-                       ef.unit, ef.co2e_factor
-                FROM emission_factors ef
-                JOIN data_sources ds ON ef.source_id = ds.id
-            """
-            params = []
-            if scope_category is not None:
-                query += " WHERE ef.scope_category = %s"
-                params.append(scope_category)
-            query += " ORDER BY ef.scope_category, ef.activity_type;"
-            cur.execute(query, tuple(params))
-            rows = cur.fetchall()
-        return [
-            {
-                "factor_id": r[0],
-                "source": r[1],
-                "source_name": r[1],
-                "version_year": r[2],
-                "source_url": r[3],
-                "url": r[3],
-                "scope_category": r[4],
-                "category_name": r[5],
-                "activity_type": r[6],
-                "unit": r[7],
-                "co2e_factor": float(r[8]),
-            }
-            for r in rows
-        ]
-    finally:
-        conn.close()
+    df = fetch_emission_factors(scope_category=scope_category)
+    if df.empty:
+        return []
+    return [
+        {
+            "factor_id": int(r["factor_id"]),
+            "source": r["source_name"],
+            "source_name": r["source_name"],
+            "version_year": int(r["version_year"]) if pd.notna(r["version_year"]) else None,
+            "source_url": r["url"],
+            "url": r["url"],
+            "scope_category": int(r["scope_category"]),
+            "category_name": r["category_name"],
+            "activity_type": r["activity_type"],
+            "unit": r["unit"],
+            "co2e_factor": float(r["co2e_factor"]),
+        }
+        for _, r in df.iterrows()
+    ]
 
 
 @router.get("/logs", summary="List Emission Factor Change Logs (Admin Only)")
 def get_factor_logs(admin_user: dict = Depends(require_admin)):
-    """Return the governance audit trail of all administrator emission factor updates."""
+    """Return the governance audit trail of all administrator emission factor updates + recalculated row counts."""
     df = fetch_factor_change_logs()
     if df.empty:
         return []
@@ -67,6 +51,7 @@ def get_factor_logs(admin_user: dict = Depends(require_admin)):
             "activity_type": r["activity_type"],
             "old_factor": float(r["old_factor"]),
             "new_factor": float(r["new_factor"]),
+            "recalculated_rows": int(r["recalculated_rows"]) if "recalculated_rows" in r and pd.notna(r["recalculated_rows"]) else 0,
             "changed_by": r["changed_by"],
             "reason": None if pd.isna(r["reason"]) else r["reason"],
             "changed_at": ts.isoformat() if pd.notna(ts) and hasattr(ts, "isoformat") else None,
@@ -114,15 +99,15 @@ def get_factor_detail(
         conn.close()
 
 
-@router.put("/{factor_id}", summary="Update Emission Factor (Admin Only)")
+@router.put("/{factor_id}", summary="Update Emission Factor & Recalculate Past Results (Admin Only)")
 def edit_emission_factor(
     factor_id: int,
     payload: UpdateFactorRequest,
     admin_user: dict = Depends(require_admin),
 ):
-    """Update a Scope 3 emission factor and record an audit entry in factor_change_logs."""
+    """Atomically update a Scope 3 emission factor, recalculate all historical records using it, and log in factor_change_logs."""
     try:
-        update_emission_factor(
+        res = update_emission_factor(
             factor_id=factor_id,
             new_factor=payload.co2e_factor,
             changed_by=admin_user["email"],
@@ -134,12 +119,16 @@ def edit_emission_factor(
             user_role=admin_user.get("role"),
             target_entity="emission_factor",
             target_id=str(factor_id),
-            details=f"Updated factor #{factor_id} to {payload.co2e_factor:.6f} kg ({payload.reason or 'No reason specified'})",
+            details=(
+                f"Updated factor #{factor_id} ({res['old_factor']:.6f} -> {payload.co2e_factor:.6f} kg), "
+                f"recalculated {res['recalculated_rows']} past row(s) ({payload.reason or 'No reason specified'})"
+            ),
         )
         return {
-            "message": f"Factor #{factor_id} updated successfully.",
+            "message": f"Factor #{factor_id} updated and {res['recalculated_rows']} historical row(s) recalculated.",
             "factor_id": factor_id,
             "new_co2e_factor": payload.co2e_factor,
+            "recalculated_rows": res["recalculated_rows"],
             "changed_by": admin_user["email"],
         }
     except ValueError as err:

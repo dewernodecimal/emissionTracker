@@ -1,11 +1,4 @@
-"""JWT Bearer API Client for Streamlit Frontend.
-
-Routes every UI page read and mutation through the FastAPI backend with
-`Authorization: Bearer <jwt_token>`. Connects to live `API_BASE_URL` (e.g. uvicorn on
-http://127.0.0.1:8000) when running, and seamlessly falls back to FastAPI's ASGI
-TestClient transport (preserving full HTTPBearer & JWT middleware validation) if
-uvicorn was not started in a separate terminal.
-"""
+"""JWT Bearer API Client for Streamlit Frontend (With Refresh Rotation, Opt-Out & Dedup Controls)."""
 from typing import Any
 import time
 import httpx
@@ -22,6 +15,7 @@ class APIPermissionError(Exception):
 
 class APIRequestError(Exception):
     """Raised for 4xx/5xx validation or processing errors from FastAPI."""
+
     def __init__(self, message: str, status_code: int = 400):
         super().__init__(message)
         self.status_code = status_code
@@ -29,6 +23,11 @@ class APIRequestError(Exception):
 
 _asgi_client = None
 _live_skip_until = 0.0
+
+
+def reset_asgi_client() -> None:
+    global _asgi_client
+    _asgi_client = None
 
 
 def _get_asgi_client():
@@ -51,7 +50,7 @@ def _extract_error_detail(resp) -> str:
             return str(detail)
     except Exception:
         pass
-    return resp.text or f"HTTP {resp.status_code}"
+    return f"Request failed (HTTP {resp.status_code})."
 
 
 def _request(
@@ -61,7 +60,7 @@ def _request(
     json_body: dict | None = None,
     params: dict | None = None,
     files: dict | None = None,
-    timeout: float = 120.0,
+    timeout: float = 90.0,
 ) -> Any:
     global _live_skip_until
     headers = {}
@@ -112,7 +111,7 @@ def _request(
     return resp.json()
 
 
-# ── 1. Authentication (JWT Issuance, Validation & Revocation) ──
+# ── 1. Authentication (Login, Signup, Email Verification, Refresh & Revocation) ──
 def api_login(email: str, password: str) -> dict:
     return _request("POST", "/auth/login", json_body={"email": email, "password": password})
 
@@ -125,14 +124,27 @@ def api_signup(full_name: str, email: str, password: str, department: str = "") 
     )
 
 
+def api_verify_email(email: str, code: str) -> dict:
+    return _request("POST", "/auth/verify-email", json_body={"email": email, "code": code})
+
+
+def api_resend_verification(email: str) -> dict:
+    return _request("POST", "/auth/resend-verification", json_body={"email": email})
+
+
+def api_refresh_session(refresh_token: str) -> dict:
+    return _request("POST", "/auth/refresh", json_body={"refresh_token": refresh_token})
+
+
 def api_validate_me(jwt_token: str) -> dict:
     """Validate Bearer JWT on every Streamlit page render and return verified user + exp."""
     data = _request("GET", "/auth/me", jwt_token=jwt_token)
     return data["user"]
 
 
-def api_logout(jwt_token: str) -> dict:
-    return _request("POST", "/auth/logout", jwt_token=jwt_token)
+def api_logout(jwt_token: str, refresh_token: str | None = None) -> dict:
+    body = {"refresh_token": refresh_token} if refresh_token else None
+    return _request("POST", "/auth/logout", jwt_token=jwt_token, json_body=body)
 
 
 # ── 2. Dashboard (JWT Protected) ──
@@ -149,18 +161,25 @@ def api_get_recent_uploads(jwt_token: str, limit: int = 6) -> list[dict]:
 
 
 # ── 3. File Upload & Ingestion Pipeline (JWT Protected) ──
-def api_ingest_file(jwt_token: str, filename: str, file_bytes: bytes) -> dict:
+def api_ingest_file(
+    jwt_token: str,
+    filename: str,
+    file_bytes: bytes,
+    allow_duplicate: bool = False,
+    allow_gemini: bool = True,
+) -> dict:
     return _request(
         "POST",
         "/uploads/ingest",
         jwt_token=jwt_token,
+        params={"allow_duplicate": allow_duplicate, "allow_gemini": allow_gemini},
         files={"file": (filename, file_bytes)},
     )
 
 
 # ── 4. Upload Batches (JWT Protected) ──
-def api_list_batches(jwt_token: str, limit: int = 500) -> list[dict]:
-    return _request("GET", "/batches", jwt_token=jwt_token, params={"limit": limit})
+def api_list_batches(jwt_token: str, limit: int = 200, offset: int = 0) -> list[dict]:
+    return _request("GET", "/batches", jwt_token=jwt_token, params={"limit": limit, "offset": offset})
 
 
 def api_get_batch_activities(jwt_token: str, batch_id: int) -> list[dict]:
@@ -172,21 +191,22 @@ def api_delete_batch(jwt_token: str, batch_id: int) -> dict:
 
 
 # ── 5. Activities & Calculated Outcomes (JWT Protected) ──
-def api_list_emissions(jwt_token: str, limit: int = 2000) -> list[dict]:
-    return _request("GET", "/emissions", jwt_token=jwt_token, params={"limit": limit})
+def api_list_emissions(jwt_token: str, limit: int = 500, offset: int = 0) -> list[dict]:
+    return _request("GET", "/emissions", jwt_token=jwt_token, params={"limit": limit, "offset": offset})
 
 
 def api_list_outcomes(
     jwt_token: str,
     batch_id: int | None = None,
     only_calculated: bool = False,
-    limit: int = 2000,
+    limit: int = 500,
+    offset: int = 0,
 ) -> list[dict]:
     return _request(
         "GET",
         "/emissions/outcomes",
         jwt_token=jwt_token,
-        params={"batch_id": batch_id, "only_calculated": only_calculated, "limit": limit},
+        params={"batch_id": batch_id, "only_calculated": only_calculated, "limit": limit, "offset": offset},
     )
 
 
@@ -194,9 +214,9 @@ def api_get_emission_detail(jwt_token: str, activity_id: int) -> dict:
     return _request("GET", f"/emissions/{activity_id}", jwt_token=jwt_token)
 
 
-# ── 6. Review List (JWT Protected) ──
-def api_list_review_items(jwt_token: str) -> list[dict]:
-    return _request("GET", "/review", jwt_token=jwt_token)
+# ── 6. Review List (JWT Protected — Includes Unknown-Classified & Unmapped Rows) ──
+def api_list_review_items(jwt_token: str, limit: int = 500) -> list[dict]:
+    return _request("GET", "/review", jwt_token=jwt_token, params={"limit": limit})
 
 
 def api_resolve_review_item(jwt_token: str, activity_id: int, factor_id: int, standard_value: float) -> dict:
@@ -206,6 +226,10 @@ def api_resolve_review_item(jwt_token: str, activity_id: int, factor_id: int, st
         jwt_token=jwt_token,
         json_body={"factor_id": factor_id, "standard_value": standard_value},
     )
+
+
+def api_delete_review_item(jwt_token: str, activity_id: int) -> dict:
+    return _request("DELETE", f"/review/{activity_id}", jwt_token=jwt_token)
 
 
 # ── 7. Emission Factors & Change Logs (JWT + Admin Role Guarded) ──

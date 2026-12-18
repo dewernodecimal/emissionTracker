@@ -1,0 +1,72 @@
+name: Scope 3 Carbon Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_superuser_pw
+          POSTGRES_DB: carbon_tracker
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      APP_ENV: development
+      CARBON_TRACKER_TESTING: "1"
+      DATABASE_URL: postgresql://carbon_app:ci_least_priv_pw_2026@localhost:5432/carbon_tracker
+      TEST_DATABASE_URL: postgresql://carbon_app:ci_least_priv_pw_2026@localhost:5432/carbon_tracker_test
+      JWT_SECRET: 9f1c2e3d4b5a69788796a5b4c3d2e1f09f1c2e3d4b5a69788796a5b4c3d2e1f0
+      GEMINI_DATA_SHARING_ENABLED: "false"
+      REQUIRE_EMAIL_VERIFICATION: "true"
+      API_BASE_URL: http://127.0.0.1:8000
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+
+      - name: Install pinned dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Provision least-privilege PostgreSQL role & isolated test database
+        env:
+          PGPASSWORD: ci_superuser_pw
+        run: |
+          psql -h localhost -U postgres -d postgres -c "CREATE ROLE carbon_app WITH LOGIN PASSWORD 'ci_least_priv_pw_2026' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;"
+          psql -h localhost -U postgres -d postgres -c "ALTER DATABASE carbon_tracker OWNER TO carbon_app;"
+          psql -h localhost -U postgres -d postgres -c "CREATE DATABASE carbon_tracker_test OWNER carbon_app;"
+          psql -h localhost -U postgres -d carbon_tracker_test -c "GRANT USAGE, CREATE ON SCHEMA public TO carbon_app;"
+
+      - name: Compile-check all Python modules
+        run: |
+          python -m py_compile app/api.py app/main.py app/config.py app/database.py app/models.py app/init_db.py app/migrations_runner.py
+
+      - name: Apply versioned database migrations on isolated test database
+        run: |
+          python -m app.migrations_runner
+
+      - name: Run full pytest suite on isolated test database
+        run: |
+          pytest -v

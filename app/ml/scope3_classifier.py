@@ -17,6 +17,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.pipeline import FeatureUnion, Pipeline
+from app.services.archive_guard import validate_office_archive_safety
 
 ML_DIR = Path(__file__).resolve().parent
 MODEL_BUNDLE_PATH = ML_DIR / "scope3_model.joblib"
@@ -95,9 +96,12 @@ def read_tables(path) -> list[tuple[str, pd.DataFrame]]:
     if suffix == ".csv":
         raw_grids.append(_load_raw_csv(file_path))
     elif suffix in (".xlsx", ".xls"):
+        if suffix == ".xlsx":
+            validate_office_archive_safety(file_path, file_path.name)
         sheets = pd.read_excel(file_path, sheet_name=None, header=None)
         raw_grids.extend(sheets.values())
     elif suffix == ".docx":
+        validate_office_archive_safety(file_path, file_path.name)
         doc = Document(str(file_path))
         for tbl in doc.tables:
             grid = pd.DataFrame([[cell.text.strip() or None for cell in row.cells] for row in tbl.rows])

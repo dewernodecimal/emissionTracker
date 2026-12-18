@@ -1,0 +1,16 @@
+[Unit]
+Description=FrugalScientific Scope 3 Carbon Tracker FastAPI Service
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=carbon
+Group=carbon
+WorkingDirectory=/opt/carbon-tracker
+EnvironmentFile=/opt/carbon-tracker/.env
+ExecStart=/opt/carbon-tracker/.venv/bin/uvicorn app.api:app --host 127.0.0.1 --port 8000 --workers 2
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

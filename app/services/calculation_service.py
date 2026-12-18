@@ -7,13 +7,27 @@ Handles:
 4. Unpivoted wide monthly summary tables
 5. Deterministic UNIT_MASTER & Factor Master lookup + Review List routing
 """
+import hashlib
 import json
 import re
 import pandas as pd
 from app.database import get_connection
-from app.services.classifier_service import resolve_unmapped_rows_with_gemini
+from app.logger import increment_metric
+from app.services.classifier_service import is_gemini_allowed, resolve_unmapped_rows_with_gemini
 from app.services.column_mapper import map_columns
+from app.services.db_service import find_duplicate_batch_by_hash, insert_upload_batch_in_tx
 from app.services.unit_converter import convert_unit_with_meta, clean_date
+
+
+class DuplicateUploadError(ValueError):
+    """Raised when an uploaded file's SHA-256 hash matches an already ingested batch."""
+
+    def __init__(self, existing_batch: dict):
+        self.existing_batch = existing_batch
+        super().__init__(
+            f"Duplicate file detected: identical content was already uploaded in Batch "
+            f"#{existing_batch['batch_id']} ('{existing_batch['filename']}')."
+        )
 
 CATEGORY_TO_SCOPE = {"Waste": 5, "Travel": 6, "Commute": 7}
 DISTANCE_UNITS = {"km", "passenger-km"}
@@ -546,9 +560,10 @@ def _process_single_dataframe(
     gemini_clf_sample_rows: int = 0,
     filename: str = None,
     ingested_by_user: str = None,
+    allow_gemini: bool = True,
 ) -> dict:
     primary_cat = detected_category.split(",")[0].strip() if detected_category else "Unknown"
-    col_map_info = map_columns(df, primary_cat)
+    col_map_info = map_columns(df, primary_cat, allow_gemini=allow_gemini)
     mapping = col_map_info["mapping"]
     header_unit_hint = col_map_info["header_unit_hint"]
     is_one_way = col_map_info["is_one_way_distance"]
@@ -692,7 +707,8 @@ def _process_single_dataframe(
         combined_desc = f"{raw_type} {raw_sub}".strip()
         stage_idx = len(staged_rows)
         needs_row_gemini = (
-            norm_key is None
+            is_gemini_allowed(allow_gemini)
+            and norm_key is None
             and std_val is not None
             and unit_err is None
             and row_cat in ("Waste", "Travel", "Commute")
@@ -731,8 +747,10 @@ def _process_single_dataframe(
         })
 
     # Batched Row-Level Gemini Fallback for ambiguous activity descriptions
-    if unmapped_for_gemini:
-        resolved_map = resolve_unmapped_rows_with_gemini(unmapped_for_gemini, raw_valid_keys)
+    if unmapped_for_gemini and is_gemini_allowed(allow_gemini):
+        resolved_map = resolve_unmapped_rows_with_gemini(
+            unmapped_for_gemini, raw_valid_keys, allow_gemini=allow_gemini
+        )
         for s_idx, matched_key in resolved_map.items():
             if matched_key and 0 <= s_idx < len(staged_rows):
                 f_info = factor_master.get(matched_key)
@@ -817,9 +835,100 @@ def _process_single_dataframe(
     }
 
 
-def ingest_and_calculate_tables(batch_id: int, tables: list[dict]) -> dict:
-    """Process and calculate CO2e across EVERY non-empty sheet/table extracted from an uploaded file."""
-    conn = get_connection()
+def _stage_unknown_dataframe_to_review(
+    cur,
+    factor_master: dict,
+    batch_id: int,
+    df: pd.DataFrame,
+    confidence_score: float,
+    extracted_by_gemini: bool = False,
+    filename: str = None,
+    ingested_by_user: str = None,
+) -> dict:
+    """Stage every non-empty row from an 'Unknown'-classified sheet into standardized_activities &
+    calculated_outcomes with status='needs_review' so zero uploaded rows are ever silently dropped.
+    """
+    col_map_info = map_columns(df, "Unknown", allow_gemini=False)
+    mapping = col_map_info["mapping"]
+    header_unit_hint = col_map_info["header_unit_hint"]
+    math_basis = _describe_math_basis(mapping, header_unit_hint, False, "Unknown", col_map_info["mapped_by"])
+
+    rev_rows = 0
+    gemini_records_count = 0
+    output_records = []
+    unknown_reason = "File classified as 'Unknown' — manual Scope 3 category & emission factor review required"
+
+    for _, row in df.iterrows():
+        row_dict = {str(k): ("" if pd.isna(v) else str(v)) for k, v in row.to_dict().items()}
+        if not any(v.strip() for v in row_dict.values()):
+            continue
+
+        raw_type = row_dict.get(mapping["activity_type"], "") if mapping["activity_type"] else ""
+        raw_val = row_dict.get(mapping["activity_value"], "") if mapping["activity_value"] else ""
+        raw_unit = row_dict.get(mapping["unit"], "") if mapping["unit"] else ""
+        raw_date = row_dict.get(mapping["date_occurred"], "") if mapping["date_occurred"] else ""
+        raw_dept = (row_dict.get(mapping["department"], "") if mapping["department"] else "").strip() or None
+        raw_emp = (row_dict.get(mapping["employee_or_entity"], "") if mapping["employee_or_entity"] else "").strip() or None
+
+        if not raw_type.strip():
+            first_non_empty = next((v.strip() for v in row_dict.values() if v.strip()), "unknown_record")
+            raw_type = first_non_empty[:120]
+
+        std_val, std_unit, orig_unit, _ = convert_unit_with_meta(raw_val, raw_unit, header_unit_hint, "")
+        iso_date = clean_date(raw_date)
+        math_col = mapping["activity_value"] or "Unmapped Quantity Column"
+
+        _, _, rec = _insert_single_activity(
+            cur=cur,
+            factor_master=factor_master,
+            batch_id=batch_id,
+            scope_num=None,
+            confidence_score=confidence_score,
+            norm_key=None,
+            fallback_label=raw_type.strip(),
+            std_val=std_val,
+            std_unit=std_unit,
+            unit_err=None,
+            key_err=unknown_reason,
+            iso_date=iso_date,
+            dept=raw_dept,
+            emp=raw_emp,
+            payload_dict=row_dict,
+            math_column=math_col,
+            pre_formula_note=None,
+            sent_to_gemini=bool(extracted_by_gemini),
+            original_unit=orig_unit,
+            filename=filename,
+            ingested_by_user=ingested_by_user,
+        )
+        output_records.append(rec)
+        if rec["sent_to_gemini"]:
+            gemini_records_count += 1
+        rev_rows += 1
+
+    return {
+        "column_mapping": mapping,
+        "mapped_by": col_map_info["mapped_by"],
+        "header_unit_hint": header_unit_hint,
+        "math_basis": math_basis,
+        "calculated_rows": 0,
+        "review_rows": rev_rows,
+        "gemini_records_count": gemini_records_count,
+        "total_co2e_kg": 0.0,
+        "records": output_records,
+    }
+
+
+def _calculate_tables_in_cursor(
+    cur,
+    factor_master: dict,
+    batch_id: int,
+    tables: list[dict],
+    b_filename: str | None,
+    b_user: str | None,
+    allow_gemini: bool = True,
+) -> dict:
+    """Process all extracted tables inside an active DB cursor (supports both Scope 3 and Unknown review staging)."""
     total_calc = 0
     total_rev = 0
     total_gemini_records = 0
@@ -830,56 +939,56 @@ def ingest_and_calculate_tables(batch_id: int, tables: list[dict]) -> dict:
     table_summaries = []
     all_records = []
 
-    try:
-        factor_master = _load_factor_master(conn)
-        with conn.cursor() as cur:
-            cur.execute("SELECT filename, ingested_by_user FROM upload_batches WHERE batch_id = %s;", (batch_id,))
-            b_meta = cur.fetchone()
-            b_filename = b_meta[0] if b_meta else None
-            b_user = b_meta[1] if b_meta else None
+    for t in tables:
+        calc_df = t.get("calc_df") if t.get("calc_df") is not None else t["df"]
+        if calc_df.empty:
+            continue
+        t_clf = t.get("classification") or {"categories": "Unknown", "confidence": 0.0}
+        if t_clf["categories"] == "Unknown":
+            res = _stage_unknown_dataframe_to_review(
+                cur=cur,
+                factor_master=factor_master,
+                batch_id=batch_id,
+                df=calc_df,
+                confidence_score=t_clf.get("confidence", 0.0),
+                extracted_by_gemini=bool(t.get("extracted_by_gemini", False)),
+                filename=b_filename,
+                ingested_by_user=b_user,
+            )
+        else:
+            res = _process_single_dataframe(
+                cur=cur,
+                factor_master=factor_master,
+                batch_id=batch_id,
+                df=calc_df,
+                detected_category=t_clf["categories"],
+                confidence_score=t_clf["confidence"],
+                extracted_by_gemini=bool(t.get("extracted_by_gemini", False)),
+                gemini_clf_sample_rows=int(t.get("gemini_clf_sample_rows", 0)),
+                filename=b_filename,
+                ingested_by_user=b_user,
+                allow_gemini=allow_gemini,
+            )
 
-            for t in tables:
-                calc_df = t.get("calc_df") if t.get("calc_df") is not None else t["df"]
-                if calc_df.empty:
-                    continue
-                t_clf = t.get("classification") or {"categories": "Unknown", "confidence": 0.0}
-                if t_clf["categories"] == "Unknown":
-                    continue
-
-                res = _process_single_dataframe(
-                    cur=cur,
-                    factor_master=factor_master,
-                    batch_id=batch_id,
-                    df=calc_df,
-                    detected_category=t_clf["categories"],
-                    confidence_score=t_clf["confidence"],
-                    extracted_by_gemini=bool(t.get("extracted_by_gemini", False)),
-                    gemini_clf_sample_rows=int(t.get("gemini_clf_sample_rows", 0)),
-                    filename=b_filename,
-                    ingested_by_user=b_user,
-                )
-                if not first_mapping:
-                    first_mapping = res["column_mapping"]
-                    first_math_basis = res["math_basis"]
-                    mapped_by = res["mapped_by"]
-                total_calc += res["calculated_rows"]
-                total_rev += res["review_rows"]
-                total_gemini_records += res["gemini_records_count"]
-                total_co2 += res["total_co2e_kg"]
-                all_records.extend(res["records"])
-                table_summaries.append({
-                    "table_index": t["index"],
-                    "category": t_clf["categories"],
-                    "calculated_rows": res["calculated_rows"],
-                    "review_rows": res["review_rows"],
-                    "gemini_records_count": res["gemini_records_count"],
-                    "total_co2e_kg": round(res["total_co2e_kg"], 4),
-                    "column_mapping": res["column_mapping"],
-                    "math_basis": res["math_basis"],
-                })
-        conn.commit()
-    finally:
-        conn.close()
+        if not first_mapping:
+            first_mapping = res["column_mapping"]
+            first_math_basis = res["math_basis"]
+            mapped_by = res["mapped_by"]
+        total_calc += res["calculated_rows"]
+        total_rev += res["review_rows"]
+        total_gemini_records += res["gemini_records_count"]
+        total_co2 += res["total_co2e_kg"]
+        all_records.extend(res["records"])
+        table_summaries.append({
+            "table_index": t["index"],
+            "category": t_clf["categories"],
+            "calculated_rows": res["calculated_rows"],
+            "review_rows": res["review_rows"],
+            "gemini_records_count": res["gemini_records_count"],
+            "total_co2e_kg": round(res["total_co2e_kg"], 4),
+            "column_mapping": res["column_mapping"],
+            "math_basis": res["math_basis"],
+        })
 
     return {
         "column_mapping": first_mapping,
@@ -894,6 +1003,95 @@ def ingest_and_calculate_tables(batch_id: int, tables: list[dict]) -> dict:
         "total_co2e_tonnes": round(total_co2 / 1000.0, 6),
         "records": all_records,
     }
+
+
+def ingest_upload_atomic(
+    filename: str,
+    primary_df: pd.DataFrame,
+    file_bytes: bytes,
+    ingested_by: str,
+    classification: dict,
+    tables: list[dict],
+    total_records_override: int,
+    all_columns: list[str],
+    allow_duplicate: bool = False,
+    allow_gemini: bool = True,
+) -> tuple[int, dict]:
+    """All-or-nothing atomic upload transaction:
+    1. Checks SHA-256 duplicate hash before writing,
+    2. Inserts upload_batches + all standardized_activities + calculated_emissions + calculated_outcomes
+       inside a SINGLE transaction, rolling back everything if any step fails.
+    """
+    file_hash = hashlib.sha256(file_bytes).hexdigest()
+    conn = get_connection()
+    try:
+        factor_master = _load_factor_master(conn)
+        with conn.cursor() as cur:
+            if not allow_duplicate:
+                dup = find_duplicate_batch_by_hash(file_hash, cur=cur)
+                if dup is not None:
+                    increment_metric("duplicate_uploads_blocked_total")
+                    raise DuplicateUploadError(dup)
+
+            batch_id = insert_upload_batch_in_tx(
+                cur=cur,
+                filename=filename,
+                df=primary_df,
+                file_bytes=file_bytes,
+                ingested_by=ingested_by,
+                detected_category=classification["categories"],
+                confidence_score=classification["confidence"],
+                decided_by=classification["decided_by"],
+                total_records_override=total_records_override,
+                all_columns=all_columns,
+                file_hash_override=file_hash,
+            )
+
+            calc_summary = _calculate_tables_in_cursor(
+                cur=cur,
+                factor_master=factor_master,
+                batch_id=batch_id,
+                tables=tables,
+                b_filename=filename,
+                b_user=(ingested_by or "").strip().lower() or None,
+                allow_gemini=allow_gemini,
+            )
+        conn.commit()
+        increment_metric("uploads_ingested_total")
+        return batch_id, calc_summary
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def ingest_and_calculate_tables(batch_id: int, tables: list[dict], allow_gemini: bool = True) -> dict:
+    """Process and calculate CO2e across EVERY non-empty sheet/table for an existing batch_id."""
+    conn = get_connection()
+    try:
+        factor_master = _load_factor_master(conn)
+        with conn.cursor() as cur:
+            cur.execute("SELECT filename, ingested_by_user FROM upload_batches WHERE batch_id = %s;", (batch_id,))
+            b_meta = cur.fetchone()
+            b_filename = b_meta[0] if b_meta else None
+            b_user = b_meta[1] if b_meta else None
+            summary = _calculate_tables_in_cursor(
+                cur=cur,
+                factor_master=factor_master,
+                batch_id=batch_id,
+                tables=tables,
+                b_filename=b_filename,
+                b_user=b_user,
+                allow_gemini=allow_gemini,
+            )
+        conn.commit()
+        return summary
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def ingest_and_calculate_batch(

@@ -14,10 +14,12 @@ Maps arbitrary user spreadsheet/table headers to standardized Scope 3 schema fie
 import difflib
 import json
 import re
-import time
 import pandas as pd
-from google import genai
-from app.config import GEMINI_API_KEY
+from app.logger import get_logger
+from app.services.classifier_service import call_gemini_with_timeout, is_gemini_allowed
+from app.services.pii_masker import mask_dataframe_for_gemini
+
+_log = get_logger("column_mapper")
 
 FUZZY_THRESHOLD = 0.76
 
@@ -106,8 +108,6 @@ NON_ACTIVITY_NUMERIC = {
     "residence pincode", "pincode", "zip", "emp code", "employee id",
     "employee number", "emp no", "wfh days", "remote days wk", "sl", "sl no", "seg id",
 }
-
-_gemini_client = None
 
 
 def _norm_header(col: str) -> str:
@@ -250,13 +250,10 @@ def _fuzzy_map_columns(columns: list[str]) -> tuple[dict, dict]:
     return mapping, scores
 
 
-def _gemini_map_missing(df: pd.DataFrame, current_mapping: dict, category: str) -> dict:
-    """Ask Gemini 2.5 Flash ONLY to fill unmapped fields when fuzzy matching couldn't resolve critical columns."""
-    global _gemini_client
-    if not GEMINI_API_KEY:
+def _gemini_map_missing(df: pd.DataFrame, current_mapping: dict, category: str, allow_gemini: bool = True) -> dict:
+    """Ask Gemini 2.5 Flash (with PII masked & hard timeout) ONLY to fill unmapped critical columns."""
+    if not is_gemini_allowed(allow_gemini):
         return current_mapping
-    if _gemini_client is None:
-        _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
     used = {v for v in current_mapping.values() if v}
     available_cols = [c for c in df.columns.tolist() if c not in used]
@@ -264,14 +261,15 @@ def _gemini_map_missing(df: pd.DataFrame, current_mapping: dict, category: str) 
     if not available_cols or not missing_fields:
         return current_mapping
 
-    sample_txt = df.head(3).to_string(index=False)
+    masked_df = mask_dataframe_for_gemini(df[available_cols], max_rows=3)
+    sample_txt = masked_df.to_string(index=False)
     prompt = f"""
 You are mapping spreadsheet columns for a Scope 3 ({category}) carbon emissions dataset.
 
 Available unmapped columns from the file:
 {available_cols}
 
-Sample rows:
+Sample rows (PII redacted):
 {sample_txt}
 
 Map any relevant columns from the available list to these missing target fields (use null if no column fits):
@@ -290,32 +288,26 @@ Field meanings:
 
 Reply ONLY with valid JSON mapping field -> exact column name or null.
 """
-    for attempt in range(2):
-        try:
-            resp = _gemini_client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=prompt,
-            )
-            raw = resp.text.strip()
-            if raw.startswith("```"):
-                raw = raw.split("```")[1]
-                if raw.startswith("json"):
-                    raw = raw[4:]
-                raw = raw.strip()
-            parsed = json.loads(raw)
-            updated = dict(current_mapping)
-            for field in missing_fields:
-                candidate = parsed.get(field)
-                if candidate in available_cols and candidate not in updated.values():
-                    updated[field] = candidate
-            return updated
-        except Exception:
-            if attempt == 0:
-                time.sleep(2)
-    return current_mapping
+    try:
+        raw = call_gemini_with_timeout(prompt)
+        if raw.startswith("```"):
+            raw = raw.split("```")[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+            raw = raw.strip()
+        parsed = json.loads(raw)
+        updated = dict(current_mapping)
+        for field in missing_fields:
+            candidate = parsed.get(field)
+            if candidate in available_cols and candidate not in updated.values():
+                updated[field] = candidate
+        return updated
+    except Exception as exc:
+        _log.warning("Gemini column-mapping fallback skipped (%s): %s", type(exc).__name__, exc)
+        return current_mapping
 
 
-def map_columns(df: pd.DataFrame, category: str = "") -> dict:
+def map_columns(df: pd.DataFrame, category: str = "", allow_gemini: bool = True) -> dict:
     """Map DataFrame columns via Fuzzy Match first, falling back to Gemini only if critical fields are missing."""
     cols = [str(c) for c in df.columns.tolist()]
     mapping, scores = _fuzzy_map_columns(cols)
@@ -324,8 +316,8 @@ def map_columns(df: pd.DataFrame, category: str = "") -> dict:
     has_quantity = mapping["activity_value"] is not None or mapping["hotel_nights"] is not None
     has_activity = mapping["activity_type"] is not None or mapping["subtype_or_disposal"] is not None or mapping["hotel_nights"] is not None
 
-    if not has_quantity or not has_activity:
-        updated = _gemini_map_missing(df, mapping, category)
+    if (not has_quantity or not has_activity) and is_gemini_allowed(allow_gemini):
+        updated = _gemini_map_missing(df, mapping, category, allow_gemini=allow_gemini)
         if updated != mapping:
             mapped_by = "fuzzy_plus_gemini"
             mapping = updated

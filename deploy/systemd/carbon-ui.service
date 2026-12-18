@@ -1,0 +1,16 @@
+[Unit]
+Description=FrugalScientific Scope 3 Carbon Tracker Streamlit UI Service
+After=network.target carbon-api.service
+
+[Service]
+Type=simple
+User=carbon
+Group=carbon
+WorkingDirectory=/opt/carbon-tracker
+EnvironmentFile=/opt/carbon-tracker/.env
+ExecStart=/opt/carbon-tracker/.venv/bin/streamlit run app/main.py --server.address 127.0.0.1 --server.port 8501 --server.headless true
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

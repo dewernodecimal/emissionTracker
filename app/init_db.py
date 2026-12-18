@@ -1,19 +1,24 @@
-"""Idempotent PostgreSQL Schema & Reference Data Bootstrapper (Powered by SQLAlchemy 2.0 Models).
+"""Idempotent PostgreSQL Migration & Official Emission Factor Bootstrapper.
 
-Can be executed standalone (`python -m app.init_db`) or called automatically at app startup
-(`app/api.py` lifespan & `app/main.py` boot). On a fresh clone, it:
-1. Automatically creates the target PostgreSQL database if missing (`ensure_database_exists()`),
-2. Builds all 9 tables, constraints, and indexes directly from `app/models.py` (`Base.metadata.create_all`),
-3. Seeds all 3 official data sources, 66 Scope 3 emission factors, and the initial Admin account.
+On startup (`app/api.py` lifespan or `python -m app.init_db`):
+1. Validates all required startup security & configuration settings (`validate_startup_config`),
+2. Applies versioned SQL migrations (`run_migrations`),
+3. Seeds the 3 official factor repositories and 66 Scope 3 emission factors,
+4. Optionally bootstraps an initial Admin account ONLY if `ADMIN_EMAIL` and
+   `ADMIN_INITIAL_PASSWORD` (>= 12 chars) are explicitly provided in environment variables
+   (no hardcoded default admin credentials exist anywhere in code).
 """
 from decimal import Decimal
-from sqlalchemy import select, text
+from sqlalchemy import select
 
-from app.database import ensure_database_exists, get_engine, get_session_factory
-from app.models import Base, DataSource, EmissionFactor, User
-from app.services.auth_service import _hash_password
+from app.config import ADMIN_EMAIL, ADMIN_INITIAL_PASSWORD, validate_startup_config
+from app.database import ensure_database_exists, get_active_database_url, get_session_factory
+from app.logger import get_logger
+from app.migrations_runner import run_migrations
+from app.models import DataSource, EmissionFactor, User
 
-_initialized = False
+_log = get_logger("init_db")
+_initialized_urls: set[str] = set()
 
 DEFAULT_SOURCES = [
     ("EPA GHG Emission Factors Hub", 2025, "https://www.epa.gov/climateleadership/ghg-emission-factors-hub"),
@@ -22,7 +27,6 @@ DEFAULT_SOURCES = [
 ]
 
 DEFAULT_FACTORS = [
-    # Core & Granular Scope 3 Factors extracted from EPA Hub 2025, UK DEFRA 2024 v1.1, and EPA WARM v15.2
     ("EPA GHG Emission Factors Hub", 6, "Travel", "flight_short", "passenger-km", 0.129822),
     ("EPA GHG Emission Factors Hub", 6, "Travel", "flight_medium", "passenger-km", 0.080842),
     ("EPA GHG Emission Factors Hub", 6, "Travel", "flight_long", "passenger-km", 0.102150),
@@ -93,86 +97,23 @@ DEFAULT_FACTORS = [
 
 
 def init_database(force: bool = False):
-    """Auto-create database, create all ORM model tables/indexes, and seed reference data."""
-    global _initialized
-    if _initialized and not force:
+    """Validate config, run versioned SQL migrations, and seed official reference data."""
+    active_url = get_active_database_url()
+    validate_startup_config(active_url)
+
+    if active_url in _initialized_urls and not force:
         return
 
-    ensure_database_exists()
-    engine = get_engine()
+    ensure_database_exists(active_url)
+    run_migrations()
 
-    # Create all 11 tables, constraints, and indexes directly from SQLAlchemy ORM models
-    Base.metadata.create_all(bind=engine)
+    # Import password hasher after config validation
+    from app.services.auth_service import _hash_password, purge_weak_default_admin
 
-    # Non-destructive column sync & calculated_outcomes backfill for existing PostgreSQL installations
-    with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS original_unit TEXT;"))
-        conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS math_column TEXT;"))
-        conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS calculation_formula TEXT;"))
-        conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS sent_to_gemini BOOLEAN NOT NULL DEFAULT FALSE;"))
-        conn.execute(text("ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'SUCCESS';"))
-        conn.execute(text("ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'API';"))
-        conn.execute(
-            text(
-                """
-                INSERT INTO calculated_outcomes (
-                    activity_id, batch_id, filename, ingested_by_user, scope_category,
-                    status, raw_activity, activity_type, math_column, original_unit,
-                    standard_value, standard_unit, factor_id, co2e_factor, factor_unit,
-                    factor_used, calculation_formula, total_co2e_kg, total_co2e_tonnes,
-                    sent_to_gemini, uncalculated_reason, date_occurred, department, employee_or_entity
-                )
-                SELECT
-                    sa.activity_id,
-                    sa.batch_id,
-                    ub.filename,
-                    ub.ingested_by_user,
-                    sa.detected_category,
-                    sa.status,
-                    sa.activity_type,
-                    sa.activity_type,
-                    COALESCE(sa.math_column, '—'),
-                    COALESCE(sa.original_unit, sa.standard_unit, '—'),
-                    sa.standard_value,
-                    sa.standard_unit,
-                    ce.factor_id,
-                    ef.co2e_factor,
-                    ef.unit,
-                    CASE
-                        WHEN ce.factor_id IS NOT NULL AND ef.factor_id IS NOT NULL THEN
-                            '#' || ef.factor_id || ' · ' || ef.activity_type || ' (' || ef.co2e_factor || ' kg/' || ef.unit || ') [' || COALESCE(ds.source_name, '') || ' ' || COALESCE(ds.version_year::text, '') || ']'
-                        ELSE '— (Not Calculated)'
-                    END,
-                    COALESCE(
-                        sa.calculation_formula,
-                        CASE
-                            WHEN ce.total_co2e_kg IS NOT NULL AND ef.co2e_factor IS NOT NULL THEN
-                                COALESCE(sa.standard_value::text, '0') || ' ' || COALESCE(sa.standard_unit, '') || ' × ' || ef.co2e_factor || ' kg/' || COALESCE(ef.unit, '') || ' = ' || ce.total_co2e_kg || ' kg CO2e'
-                            ELSE 'Not calculated — ' || COALESCE(sa.review_reason, 'Missing factor or quantity')
-                        END
-                    ),
-                    ce.total_co2e_kg,
-                    ce.total_co2e_tonnes,
-                    COALESCE(sa.sent_to_gemini, FALSE),
-                    sa.review_reason,
-                    sa.date_occurred,
-                    sa.department,
-                    sa.employee_or_entity
-                FROM standardized_activities sa
-                JOIN upload_batches ub ON sa.batch_id = ub.batch_id
-                LEFT JOIN calculated_emissions ce ON sa.activity_id = ce.activity_id
-                LEFT JOIN emission_factors ef ON ce.factor_id = ef.factor_id
-                LEFT JOIN data_sources ds ON ef.source_id = ds.id
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM calculated_outcomes co WHERE co.activity_id = sa.activity_id
-                );
-                """
-            )
-        )
+    purge_weak_default_admin()
 
     SessionLocal = get_session_factory()
     with SessionLocal() as session:
-        # 1. Seed official factor repositories
         existing_sources = {
             ds.source_name: ds for ds in session.scalars(select(DataSource)).all()
         }
@@ -183,7 +124,6 @@ def init_database(force: bool = False):
                 session.flush()
                 existing_sources[s_name] = ds
 
-        # 2. Seed Scope 3 emission factors without overwriting admin updates
         existing_types = set(
             session.scalars(select(EmissionFactor.activity_type)).all()
         )
@@ -201,26 +141,29 @@ def init_database(force: bool = False):
                 )
                 existing_types.add(act_type)
 
-        # 3. Seed default Admin account once without overwriting password changes
-        admin_exists = session.scalar(
-            select(User.user_id).where(User.email == "xyz@gmail.com")
-        )
-        if not admin_exists:
-            session.add(
-                User(
-                    full_name="Admin",
-                    email="xyz@gmail.com",
-                    password_hash=_hash_password("123456"),
-                    department="Administration",
-                    role="admin",
-                )
+        # Bootstrap initial Admin ONLY when ADMIN_EMAIL and ADMIN_INITIAL_PASSWORD are provided via env
+        if ADMIN_EMAIL and ADMIN_INITIAL_PASSWORD:
+            admin_exists = session.scalar(
+                select(User.user_id).where(User.email == ADMIN_EMAIL)
             )
+            if not admin_exists:
+                session.add(
+                    User(
+                        full_name="Administrator",
+                        email=ADMIN_EMAIL,
+                        password_hash=_hash_password(ADMIN_INITIAL_PASSWORD),
+                        department="Administration",
+                        role="admin",
+                        email_verified=True,
+                    )
+                )
+                _log.info("Bootstrapped initial administrator account for %s from environment.", ADMIN_EMAIL)
 
         session.commit()
 
-    _initialized = True
+    _initialized_urls.add(active_url)
 
 
 if __name__ == "__main__":
     init_database(force=True)
-    print("Database, ORM model tables, and Scope 3 emission factors initialized successfully.")
+    print("Database migrations and Scope 3 emission factors initialized successfully.")

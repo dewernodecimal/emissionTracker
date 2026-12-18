@@ -5,13 +5,17 @@ from app.database import get_connection
 from app.routes.deps import get_current_user
 from app.schemas import ResolveReviewRequest
 from app.services.calculation_service import resolve_review_activity
-from app.services.db_service import fetch_review_items, log_user_activity
+from app.services.db_service import fetch_review_items, fetch_review_summary_sql, log_user_activity
 
 router = APIRouter(prefix="/review", tags=["5. Review List (Exceptions)"])
 
 
 def _clean_val(v):
-    return None if (v is None or (isinstance(v, float) and pd.isna(v)) or pd.isna(v)) else v
+    if v is None:
+        return None
+    if isinstance(v, (dict, list)):
+        return v
+    return None if (isinstance(v, float) and pd.isna(v)) or pd.isna(v) else v
 
 
 def _serialize_review_row(r) -> dict:
@@ -25,6 +29,7 @@ def _serialize_review_row(r) -> dict:
         "detected_category": scope_cat,
         "activity_type": _clean_val(r["activity_type"]),
         "math_column": _clean_val(r.get("math_column")) or "—",
+        "original_unit": _clean_val(r.get("original_unit")) or "—",
         "standard_value": float(r["standard_value"]) if pd.notna(r["standard_value"]) else None,
         "standard_unit": _clean_val(r["standard_unit"]),
         "calculation_formula": _clean_val(r.get("calculation_formula")),
@@ -37,57 +42,48 @@ def _serialize_review_row(r) -> dict:
     }
 
 
-@router.get("", summary="List Unmatched / Incomplete Review Items")
+@router.get("", summary="List Unmatched / Incomplete Review Items (Including Unknown-Classified Files)")
 def list_review_items(
     batch_id: Optional[int] = Query(None, description="Optional filter by batch_id"),
+    limit: int = Query(500, ge=1, le=2000),
     current_user: dict = Depends(get_current_user),
 ):
-    """Return rows routed to the Review List where no factor matched or value/unit needed manual verification."""
+    """Return rows routed to review (including Unknown-classified files) using SQL pushdown."""
     is_admin = current_user.get("role") == "admin"
-    df = fetch_review_items(user_email=current_user["email"], is_admin=is_admin)
+    df = fetch_review_items(
+        user_email=current_user["email"],
+        is_admin=is_admin,
+        batch_id=batch_id,
+        limit=limit,
+    )
     if df.empty:
         return []
-    if batch_id is not None:
-        df = df[df["batch_id"] == batch_id]
     return [_serialize_review_row(r) for _, r in df.iterrows()]
 
 
-@router.get("/summary", summary="Group Pending Review Items by Reason")
+@router.get("/summary", summary="Group Pending Review Items by Reason (SQL GROUP BY)")
 def get_review_summary(current_user: dict = Depends(get_current_user)):
-    """Summarize pending Review List rows grouped by review_reason and filename."""
+    """Summarize pending Review List rows directly in SQL."""
     is_admin = current_user.get("role") == "admin"
-    df = fetch_review_items(user_email=current_user["email"], is_admin=is_admin)
-    if df.empty:
-        return {"pending_count": 0, "by_reason": []}
-
-    reasons = (
-        df.groupby("review_reason", dropna=False)["activity_id"]
-        .count()
-        .reset_index()
-        .rename(columns={"activity_id": "count"})
-        .sort_values("count", ascending=False)
-    )
-    return {
-        "pending_count": int(len(df)),
-        "by_reason": [
-            {"review_reason": _clean_val(r["review_reason"]) or "Unspecified", "count": int(r["count"])}
-            for _, r in reasons.iterrows()
-        ],
-    }
+    return fetch_review_summary_sql(user_email=current_user["email"], is_admin=is_admin)
 
 
-@router.get("/{activity_id}", summary="Get Single Review Item Details")
+@router.get("/{activity_id}", summary="Get Single Review Item Details (Direct SQL Lookup)")
 def get_review_item_detail(
     activity_id: int,
     current_user: dict = Depends(get_current_user),
 ):
-    """Inspect a single Review List row and its original raw spreadsheet payload."""
+    """Inspect a single Review List row directly by activity_id in SQL."""
     is_admin = current_user.get("role") == "admin"
-    df = fetch_review_items(user_email=current_user["email"], is_admin=is_admin)
-    matched = df[df["activity_id"] == activity_id] if not df.empty else pd.DataFrame()
-    if matched.empty:
+    df = fetch_review_items(
+        user_email=current_user["email"],
+        is_admin=is_admin,
+        activity_id=activity_id,
+        limit=1,
+    )
+    if df.empty:
         raise HTTPException(status_code=404, detail=f"Review item #{activity_id} not found or already resolved.")
-    return _serialize_review_row(matched.iloc[0])
+    return _serialize_review_row(df.iloc[0])
 
 
 @router.post("/{activity_id}/resolve", summary="Approve & Calculate a Review List Row")
@@ -96,7 +92,7 @@ def resolve_review_item(
     payload: ResolveReviewRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    """Assign an emission factor and standardized value to a Review List row and move it to Calculated Emissions."""
+    """Assign an emission factor and standardized value to a Review List row and move it to Calculated Outcomes."""
     is_admin = current_user.get("role") == "admin"
     try:
         result = resolve_review_activity(
@@ -129,7 +125,7 @@ def delete_review_item(
     activity_id: int,
     current_user: dict = Depends(get_current_user),
 ):
-    """Remove an invalid or corrupted `needs_review` row from standardized_activities."""
+    """Remove an invalid or corrupted `needs_review` row from standardized_activities and calculated_outcomes."""
     is_admin = current_user.get("role") == "admin"
     conn = get_connection()
     try:
@@ -146,7 +142,7 @@ def delete_review_item(
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail=f"Activity #{activity_id} not found.")
-            if not is_admin and row[1] != current_user["email"]:
+            if not is_admin and (row[1] or "").lower() != current_user["email"].lower():
                 raise HTTPException(status_code=403, detail="You can only delete review items from your own uploads.")
             if row[0] != "needs_review":
                 raise HTTPException(status_code=400, detail=f"Activity #{activity_id} is already calculated.")

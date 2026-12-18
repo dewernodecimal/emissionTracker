@@ -3,9 +3,11 @@ import tempfile
 from pathlib import Path
 import pandas as pd
 from app.ml.scope3_classifier import read_tables, classify_table
+from app.services.archive_guard import validate_office_archive_safety
 from app.services.classifier_service import (
     classify_with_gemini_fallback,
     extract_structured_table_from_text,
+    is_gemini_allowed,
 )
 from app.services.column_mapper import unpivot_wide_monthly_table
 
@@ -36,8 +38,13 @@ def _make_arrow_safe(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _classify_single_table(title_text: str, raw_df: pd.DataFrame, calc_df: pd.DataFrame) -> dict:
-    """Classify one extracted sheet/table via trained ML model first, with Gemini fallback if < 70%."""
+def _classify_single_table(
+    title_text: str,
+    raw_df: pd.DataFrame,
+    calc_df: pd.DataFrame,
+    allow_gemini: bool = True,
+) -> dict:
+    """Classify one extracted sheet/table via trained ML model first, with PII-masked Gemini fallback if < 70%."""
     ml_out = classify_table(title_text, raw_df)
     if ml_out["decided_by"] == "trained_model" and ml_out["category"] != "Unknown":
         return {
@@ -60,8 +67,19 @@ def _classify_single_table(title_text: str, raw_df: pd.DataFrame, calc_df: pd.Da
             ),
         }
 
+    if not is_gemini_allowed(allow_gemini):
+        return {
+            "categories": ml_out["category"] or "Unknown",
+            "confidence": ml_out["confidence"],
+            "decided_by": "trained_model_no_gemini",
+            "reason": (
+                f"Local ML confidence was {ml_out['confidence']:.0%} ('{ml_out['category'] or 'Unknown'}'); "
+                "Gemini AI fallback disabled by privacy setting."
+            ),
+        }
+
     try:
-        gem = classify_with_gemini_fallback(calc_df)
+        gem = classify_with_gemini_fallback(calc_df, allow_gemini=allow_gemini)
         return {
             "categories": gem["categories"],
             "confidence": gem.get("confidence") or ml_out["confidence"],
@@ -77,11 +95,15 @@ def _classify_single_table(title_text: str, raw_df: pd.DataFrame, calc_df: pd.Da
         }
 
 
-def process_uploaded_bytes(filename: str, content: bytes) -> dict:
-    """Extract, unpivot (if wide monthly), and classify EVERY sheet/table in an uploaded file."""
+def process_uploaded_bytes(filename: str, content: bytes, allow_gemini: bool = True) -> dict:
+    """Validate archive safety, extract, unpivot (if wide monthly), and classify EVERY sheet/table."""
     ext = Path(filename).suffix.lower()
     if ext not in {".csv", ".xlsx", ".xls", ".docx"}:
         raise ValueError(f"Unsupported file type: {ext}")
+
+    # Zip-bomb & XML DTD/entity protection before touching openpyxl or python-docx
+    if ext in {".xlsx", ".docx"}:
+        validate_office_archive_safety(content, filename)
 
     tmp_fd, tmp_path = tempfile.mkstemp(suffix=ext)
     os.close(tmp_fd)
@@ -95,8 +117,8 @@ def process_uploaded_bytes(filename: str, content: bytes) -> dict:
                 from docx import Document
                 doc = Document(tmp_path)
                 paras = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-                if paras:
-                    gem_ext = extract_structured_table_from_text(paras)
+                if paras and is_gemini_allowed(allow_gemini):
+                    gem_ext = extract_structured_table_from_text(paras, allow_gemini=allow_gemini)
                     if gem_ext["rows"]:
                         struct_df = _make_arrow_safe(pd.DataFrame(gem_ext["rows"]))
                         clf = {
@@ -143,7 +165,7 @@ def process_uploaded_bytes(filename: str, content: bytes) -> dict:
                 continue
 
             calc_df, was_unpivoted = unpivot_wide_monthly_table(safe_df)
-            t_clf = _classify_single_table(title_text, safe_df, calc_df)
+            t_clf = _classify_single_table(title_text, safe_df, calc_df, allow_gemini=allow_gemini)
             note_title = title_text.strip()
             if was_unpivoted:
                 note_title = f"{note_title} · Unpivoted monthly columns into {len(calc_df)} rows".strip(" ·")
