@@ -227,8 +227,18 @@ def api_list_factor_logs(jwt_token: str) -> list[dict]:
 
 
 # ── 8. User Activity Logs (JWT Protected) ──
-def api_list_user_logs(jwt_token: str, action_type: str | None = None, limit: int = 300) -> list[dict]:
-    return _request("GET", "/logs", jwt_token=jwt_token, params={"action_type": action_type, "limit": limit})
+def api_list_user_logs(
+    jwt_token: str,
+    action_type: str | None = None,
+    status: str | None = None,
+    limit: int = 300,
+) -> list[dict]:
+    return _request(
+        "GET",
+        "/logs",
+        jwt_token=jwt_token,
+        params={"action_type": action_type, "status": status, "limit": limit},
+    )
 
 
 def api_log_ui_event(
@@ -237,6 +247,7 @@ def api_log_ui_event(
     target_entity: str | None = None,
     target_id: str | None = None,
     details: str | None = None,
+    status: str = "SUCCESS",
 ) -> dict:
     return _request(
         "POST",
@@ -244,6 +255,7 @@ def api_log_ui_event(
         jwt_token=jwt_token,
         json_body={
             "action_type": action_type,
+            "status": status,
             "target_entity": target_entity,
             "target_id": target_id,
             "details": details,

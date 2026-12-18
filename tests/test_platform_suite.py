@@ -176,6 +176,7 @@ class TestClassifierAndEndToEndAPI(unittest.TestCase):
             cur.execute("SELECT user_id, full_name, email, department, role FROM users ORDER BY user_id ASC LIMIT 1;")
             u = cur.fetchone()
         conn.close()
+        cls.user_email = u[2]
         cls.token = create_access_token({
             "user_id": u[0],
             "full_name": u[1],
@@ -298,6 +299,27 @@ class TestClassifierAndEndToEndAPI(unittest.TestCase):
         actions_logged = [entry["action_type"] for entry in r_logs.json()]
         self.assertIn("UPLOAD_FILE", actions_logged)
         self.assertIn("DELETE_BATCH", actions_logged)
+
+    def test_user_activity_logs_edge_cases(self):
+        # 1. Failed login attempt logs LOGIN_FAILED with status='FAILED'
+        r_bad_login = self.client.post(
+            "/auth/login",
+            json={"email": self.user_email, "password": "wrongpassword_edge_case"},
+        )
+        self.assertEqual(r_bad_login.status_code, 401)
+
+        # 2. Failed delete on missing batch logs DELETE_BATCH_FAILED with status='FAILED'
+        r_bad_del = self.client.delete("/batches/99999999", headers=self.headers)
+        self.assertEqual(r_bad_del.status_code, 404)
+
+        # 3. Query logs filtered by status='FAILED'
+        r_failed_logs = self.client.get("/logs?status=FAILED&limit=30", headers=self.headers)
+        self.assertEqual(r_failed_logs.status_code, 200)
+        failed_entries = r_failed_logs.json()
+        failed_actions = [e["action_type"] for e in failed_entries]
+        self.assertIn("LOGIN_FAILED", failed_actions)
+        self.assertIn("DELETE_BATCH_FAILED", failed_actions)
+        self.assertTrue(all(e["status"] == "FAILED" for e in failed_entries))
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ async def _parse_upload(file: UploadFile, current_user: dict | None = None) -> t
             log_user_activity(
                 current_user["email"], "UPLOAD_ERROR", current_user.get("role"),
                 "upload_file", filename, f"Rejected unsupported file extension '{ext or 'none'}'",
+                status="FAILED",
             )
         raise HTTPException(
             status_code=400,
@@ -37,6 +38,7 @@ async def _parse_upload(file: UploadFile, current_user: dict | None = None) -> t
             log_user_activity(
                 current_user["email"], "UPLOAD_ERROR", current_user.get("role"),
                 "upload_file", filename, "Rejected empty file (0 bytes)",
+                status="FAILED",
             )
         raise HTTPException(
             status_code=400,
@@ -49,6 +51,7 @@ async def _parse_upload(file: UploadFile, current_user: dict | None = None) -> t
             log_user_activity(
                 current_user["email"], "UPLOAD_ERROR", current_user.get("role"),
                 "upload_file", filename, f"Rejected oversized file ({mb:.1f} MB > {MAX_FILE_SIZE_MB} MB)",
+                status="FAILED",
             )
         raise HTTPException(
             status_code=413,
@@ -62,6 +65,7 @@ async def _parse_upload(file: UploadFile, current_user: dict | None = None) -> t
             log_user_activity(
                 current_user["email"], "UPLOAD_ERROR", current_user.get("role"),
                 "upload_file", filename, "Corrupted or password-protected Office file",
+                status="FAILED",
             )
         raise HTTPException(
             status_code=400,
@@ -77,6 +81,7 @@ async def _parse_upload(file: UploadFile, current_user: dict | None = None) -> t
             log_user_activity(
                 current_user["email"], "UPLOAD_ERROR", current_user.get("role"),
                 "upload_file", filename, friendly_val,
+                status="FAILED",
             )
         raise HTTPException(status_code=400, detail=friendly_val)
     except Exception as err:
@@ -90,6 +95,7 @@ async def _parse_upload(file: UploadFile, current_user: dict | None = None) -> t
             log_user_activity(
                 current_user["email"], "UPLOAD_ERROR", current_user.get("role"),
                 "upload_file", filename, friendly,
+                status="FAILED",
             )
         raise HTTPException(status_code=400, detail=friendly)
 
@@ -98,6 +104,7 @@ async def _parse_upload(file: UploadFile, current_user: dict | None = None) -> t
             log_user_activity(
                 current_user["email"], "UPLOAD_REJECTED", current_user.get("role"),
                 "upload_file", filename, parsed["message"],
+                status="FAILED",
             )
         raise HTTPException(status_code=422, detail=parsed["message"])
     return content, parsed

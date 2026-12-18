@@ -540,9 +540,16 @@ def _build_output_docx(
     return buf.getvalue()
 
 
-def _safe_log_ui_event(jwt_token: str, action_type: str, target_entity: str, target_id: str, details: str):
+def _safe_log_ui_event(
+    jwt_token: str,
+    action_type: str,
+    target_entity: str,
+    target_id: str,
+    details: str,
+    status: str = "SUCCESS",
+):
     try:
-        api_log_ui_event(jwt_token, action_type, target_entity, target_id, details)
+        api_log_ui_event(jwt_token, action_type, target_entity, target_id, details, status=status)
     except Exception:
         pass
 
@@ -938,15 +945,27 @@ try:
 
         if uploaded_files:
             for file in uploaded_files:
+                upload_key = getattr(file, "file_id", f"{file.name}_{file.size}")
                 if file.size == 0:
                     st.warning(f"'{file.name}' is empty (0 bytes). Skipping.")
+                    if upload_key not in seen_keys:
+                        seen_keys.add(upload_key)
+                        _safe_log_ui_event(
+                            jwt_token, "UPLOAD_ERROR", "upload_file", file.name,
+                            f"Skipped empty 0-byte file '{file.name}' in UI", status="FAILED",
+                        )
                     continue
                 if file.size > MAX_FILE_SIZE_BYTES:
                     mb = file.size / (1024 * 1024)
                     st.error(f"'{file.name}' is {mb:.1f} MB — exceeds the {MAX_FILE_SIZE_MB} MB limit.")
+                    if upload_key not in seen_keys:
+                        seen_keys.add(upload_key)
+                        _safe_log_ui_event(
+                            jwt_token, "UPLOAD_ERROR", "upload_file", file.name,
+                            f"Skipped oversized file '{file.name}' ({mb:.1f} MB > {MAX_FILE_SIZE_MB} MB) in UI", status="FAILED",
+                        )
                     continue
 
-                upload_key = getattr(file, "file_id", f"{file.name}_{file.size}")
                 if upload_key not in seen_keys:
                     file_bytes = file.getvalue()
                     with st.spinner(f"Ingesting '{file.name}' via JWT API (extraction, classification, column mapping & CO₂e calculation)..."):
@@ -1333,24 +1352,41 @@ try:
         render_header(
             "Audit & Governance",
             "User Activity Logs",
-            "Chronological log of actions performed across the platform (uploads, deletions, exports, factor updates, and sign-ins).",
+            "Chronological audit log of user actions and failures across the UI and API (logins, signups, uploads, updates, deletions, exports, and denied access).",
         )
-        user_logs = api_list_user_logs(jwt_token, limit=400)
+        user_logs = api_list_user_logs(jwt_token, limit=500)
         df_ulogs = pd.DataFrame(user_logs)
         with st.container(border=True):
             if df_ulogs.empty:
                 st.info("No user activity logs recorded yet.")
             else:
-                actions_avail = ["All Actions"] + sorted(df_ulogs["action_type"].dropna().unique().tolist())
-                chosen_action = st.selectbox("Filter by Action Type", actions_avail, key="filter_user_action")
+                f_c1, f_c2, f_c3, f_c4 = st.columns([1.4, 1.1, 1.4, 1.0])
+                with f_c1:
+                    actions_avail = ["All Actions"] + sorted(df_ulogs["action_type"].dropna().unique().tolist())
+                    chosen_action = st.selectbox("Action Type", actions_avail, key="filter_user_action")
+                with f_c2:
+                    statuses_avail = ["All Statuses"] + sorted(
+                        df_ulogs["status"].dropna().unique().tolist() if "status" in df_ulogs.columns else ["SUCCESS"]
+                    )
+                    chosen_status = st.selectbox("Status", statuses_avail, key="filter_user_status")
+                with f_c3:
+                    users_avail = ["All Users"] + sorted(df_ulogs["user_email"].dropna().unique().tolist())
+                    chosen_user = st.selectbox("User", users_avail, key="filter_user_email")
+
                 if chosen_action != "All Actions":
                     df_ulogs = df_ulogs[df_ulogs["action_type"] == chosen_action]
+                if chosen_status != "All Statuses" and "status" in df_ulogs.columns:
+                    df_ulogs = df_ulogs[df_ulogs["status"] == chosen_status]
+                if chosen_user != "All Users":
+                    df_ulogs = df_ulogs[df_ulogs["user_email"] == chosen_user]
 
                 display_ulogs = pd.DataFrame({
                     "Log #": df_ulogs["log_id"].apply(lambda x: f"#{x}"),
                     "User": df_ulogs["user_email"],
                     "Role": df_ulogs["user_role"].fillna("—").str.title(),
                     "Action": df_ulogs["action_type"],
+                    "Status": df_ulogs["status"].fillna("SUCCESS") if "status" in df_ulogs.columns else "SUCCESS",
+                    "Source": df_ulogs["source"].fillna("API") if "source" in df_ulogs.columns else "API",
                     "Target": df_ulogs.apply(
                         lambda r: f"{r['target_entity']} #{r['target_id']}"
                         if r.get("target_entity") and r.get("target_id")
@@ -1360,6 +1396,16 @@ try:
                     "Details": df_ulogs["details"].fillna("—"),
                     "Timestamp": pd.to_datetime(df_ulogs["created_at"]).dt.strftime("%d %b %Y · %I:%M:%S %p"),
                 })
+                with f_c4:
+                    st.write("")
+                    st.write("")
+                    st.download_button(
+                        label="Export Logs CSV",
+                        data=display_ulogs.to_csv(index=False).encode("utf-8"),
+                        file_name="user_activity_logs.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                    )
                 st.dataframe(display_ulogs, use_container_width=True, hide_index=True)
 
     elif page == "Emission Factors" and is_admin:

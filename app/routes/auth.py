@@ -18,6 +18,16 @@ def signup(payload: SignUpRequest):
     """Create a new employee user in PostgreSQL and return a 30-minute JWT Bearer token."""
     ok, result = register_user(payload.full_name, payload.email, payload.password, payload.department)
     if not ok:
+        log_user_activity(
+            user_email=payload.email,
+            action_type="SIGNUP_FAILED",
+            user_role="employee",
+            target_entity="user",
+            target_id=payload.email,
+            details=str(result),
+            status="FAILED",
+            source="API",
+        )
         raise HTTPException(status_code=400, detail=result)
     token = create_access_token(result)
     log_user_activity(
@@ -42,6 +52,16 @@ def login(payload: LoginRequest):
     """Verify credentials against PostgreSQL and return a 30-minute JWT Bearer access_token."""
     ok, result = authenticate_user(payload.email, payload.password)
     if not ok:
+        log_user_activity(
+            user_email=payload.email,
+            action_type="LOGIN_FAILED",
+            user_role=None,
+            target_entity="user",
+            target_id=payload.email,
+            details=str(result),
+            status="FAILED",
+            source="API",
+        )
         raise HTTPException(status_code=401, detail=result)
     token = create_access_token(result)
     log_user_activity(

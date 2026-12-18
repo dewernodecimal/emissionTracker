@@ -274,17 +274,20 @@ class CalculatedOutcome(Base):
 
 
 class UserActivityLog(Base):
-    """Audit log of all user actions performed on the UI and API (uploads, deletes, factor edits, exports, auth)."""
+    """Audit log of all user actions performed on the UI and API (logins, signups, uploads, updates, deletes, exports, errors)."""
     __tablename__ = "user_activity_logs"
     __table_args__ = (
         Index("idx_user_logs_email", "user_email"),
         Index("idx_user_logs_action", "action_type"),
+        Index("idx_user_logs_status", "status"),
     )
 
     log_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_email: Mapped[str] = mapped_column(Text, nullable=False)
     user_role: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     action_type: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="SUCCESS", server_default="SUCCESS")
+    source: Mapped[str] = mapped_column(Text, nullable=False, default="API", server_default="API")
     target_entity: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     target_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

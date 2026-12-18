@@ -143,4 +143,13 @@ def edit_emission_factor(
             "changed_by": admin_user["email"],
         }
     except ValueError as err:
+        log_user_activity(
+            user_email=admin_user["email"],
+            action_type="UPDATE_FACTOR_FAILED",
+            user_role=admin_user.get("role"),
+            target_entity="emission_factor",
+            target_id=str(factor_id),
+            details=str(err),
+            status="FAILED",
+        )
         raise HTTPException(status_code=404, detail=str(err))

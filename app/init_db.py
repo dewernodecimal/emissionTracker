@@ -110,6 +110,8 @@ def init_database(force: bool = False):
         conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS math_column TEXT;"))
         conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS calculation_formula TEXT;"))
         conn.execute(text("ALTER TABLE standardized_activities ADD COLUMN IF NOT EXISTS sent_to_gemini BOOLEAN NOT NULL DEFAULT FALSE;"))
+        conn.execute(text("ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'SUCCESS';"))
+        conn.execute(text("ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'API';"))
         conn.execute(
             text(
                 """

@@ -134,8 +134,26 @@ def delete_batch(
             cur.execute("SELECT ingested_by_user, filename FROM upload_batches WHERE batch_id = %s;", (batch_id,))
             row = cur.fetchone()
             if not row:
+                log_user_activity(
+                    user_email=current_user["email"],
+                    action_type="DELETE_BATCH_FAILED",
+                    user_role=current_user.get("role"),
+                    target_entity="upload_batch",
+                    target_id=str(batch_id),
+                    details=f"Batch #{batch_id} not found for deletion",
+                    status="FAILED",
+                )
                 raise HTTPException(status_code=404, detail=f"Batch #{batch_id} not found.")
             if not is_admin and row[0] != current_user["email"]:
+                log_user_activity(
+                    user_email=current_user["email"],
+                    action_type="DELETE_BATCH_DENIED",
+                    user_role=current_user.get("role"),
+                    target_entity="upload_batch",
+                    target_id=str(batch_id),
+                    details=f"Attempted to delete another user's batch #{batch_id} ('{row[1]}')",
+                    status="DENIED",
+                )
                 raise HTTPException(status_code=403, detail="You can only delete batches that you uploaded.")
 
             cur.execute("DELETE FROM calculated_outcomes WHERE batch_id = %s;", (batch_id,))

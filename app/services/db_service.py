@@ -297,7 +297,7 @@ def fetch_factor_change_logs() -> pd.DataFrame:
 
 
 def ensure_user_activity_logs_table():
-    """Ensure user_activity_logs exists before writing or querying UI/API audit events."""
+    """Ensure user_activity_logs exists (including status & source columns) before writing or querying audit events."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -308,6 +308,8 @@ def ensure_user_activity_logs_table():
                     user_email TEXT NOT NULL,
                     user_role TEXT,
                     action_type TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'SUCCESS',
+                    source TEXT NOT NULL DEFAULT 'API',
                     target_entity TEXT,
                     target_id TEXT,
                     details TEXT,
@@ -315,6 +317,8 @@ def ensure_user_activity_logs_table():
                 );
                 """
             )
+            cur.execute("ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'SUCCESS';")
+            cur.execute("ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'API';")
         conn.commit()
     finally:
         conn.close()
@@ -327,10 +331,15 @@ def log_user_activity(
     target_entity: str = None,
     target_id: str = None,
     details: str = None,
+    status: str = "SUCCESS",
+    source: str = "API",
 ) -> int | None:
-    """Record a user action (UPLOAD_FILE, DELETE_BATCH, LOGIN, LOGOUT, UPDATE_FACTOR, EXPORT_REPORT, etc.) in user_activity_logs."""
-    if not user_email or not action_type:
+    """Record any user action or failure (LOGIN, SIGNUP, UPLOAD, UPDATE, DELETE, EXPORT, DENIED) in user_activity_logs."""
+    if not action_type:
         return None
+    safe_email = str(user_email).strip()[:200] if user_email and str(user_email).strip() else "anonymous"
+    safe_status = str(status).strip().upper()[:32] if status else "SUCCESS"
+    safe_source = str(source).strip().upper()[:16] if source else "API"
     ensure_user_activity_logs_table()
     conn = get_connection()
     try:
@@ -338,17 +347,19 @@ def log_user_activity(
             cur.execute(
                 """
                 INSERT INTO user_activity_logs
-                    (user_email, user_role, action_type, target_entity, target_id, details)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                    (user_email, user_role, action_type, status, source, target_entity, target_id, details)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING log_id;
                 """,
                 (
-                    str(user_email).strip(),
-                    str(user_role).strip() if user_role else None,
-                    str(action_type).strip().upper(),
-                    str(target_entity).strip() if target_entity else None,
-                    str(target_id).strip() if target_id is not None else None,
-                    str(details).strip() if details else None,
+                    safe_email,
+                    str(user_role).strip()[:32] if user_role else None,
+                    str(action_type).strip().upper()[:64],
+                    safe_status,
+                    safe_source,
+                    str(target_entity).strip()[:64] if target_entity else None,
+                    str(target_id).strip()[:128] if target_id is not None else None,
+                    str(details).strip()[:1000] if details else None,
                 ),
             )
             log_id = cur.fetchone()[0]
@@ -369,7 +380,7 @@ def fetch_user_activity_logs(user_email: str = None, is_admin: bool = True, limi
             if not is_admin and user_email:
                 cur.execute(
                     """
-                    SELECT log_id, user_email, user_role, action_type,
+                    SELECT log_id, user_email, user_role, action_type, status, source,
                            target_entity, target_id, details, created_at
                     FROM user_activity_logs
                     WHERE user_email = %s
@@ -381,7 +392,7 @@ def fetch_user_activity_logs(user_email: str = None, is_admin: bool = True, limi
             else:
                 cur.execute(
                     """
-                    SELECT log_id, user_email, user_role, action_type,
+                    SELECT log_id, user_email, user_role, action_type, status, source,
                            target_entity, target_id, details, created_at
                     FROM user_activity_logs
                     ORDER BY created_at DESC, log_id DESC

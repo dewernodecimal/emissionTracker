@@ -5,7 +5,7 @@ from app.database import get_connection
 from app.routes.deps import get_current_user
 from app.schemas import ResolveReviewRequest
 from app.services.calculation_service import resolve_review_activity
-from app.services.db_service import fetch_review_items
+from app.services.db_service import fetch_review_items, log_user_activity
 
 router = APIRouter(prefix="/review", tags=["5. Review List (Exceptions)"])
 
@@ -106,6 +106,15 @@ def resolve_review_item(
             user_email=current_user["email"],
             is_admin=is_admin,
         )
+        log_user_activity(
+            user_email=current_user["email"],
+            action_type="UPDATE_ACTIVITY",
+            user_role=current_user.get("role"),
+            target_entity="activity",
+            target_id=str(activity_id),
+            details=f"Assigned factor #{payload.factor_id} ({payload.standard_value} std) -> {result['total_co2e_kg']} kg CO2e",
+            status="SUCCESS",
+        )
         return {"message": "Review item resolved and calculated", **result}
     except LookupError as err:
         raise HTTPException(status_code=404, detail=str(err))
@@ -142,8 +151,18 @@ def delete_review_item(
             if row[0] != "needs_review":
                 raise HTTPException(status_code=400, detail=f"Activity #{activity_id} is already calculated.")
 
+            cur.execute("DELETE FROM calculated_outcomes WHERE activity_id = %s;", (activity_id,))
             cur.execute("DELETE FROM standardized_activities WHERE activity_id = %s;", (activity_id,))
         conn.commit()
+        log_user_activity(
+            user_email=current_user["email"],
+            action_type="DELETE_ACTIVITY",
+            user_role=current_user.get("role"),
+            target_entity="activity",
+            target_id=str(activity_id),
+            details=f"Deleted uncalculated activity #{activity_id}",
+            status="SUCCESS",
+        )
         return {"message": f"Review item #{activity_id} deleted."}
     finally:
         conn.close()
