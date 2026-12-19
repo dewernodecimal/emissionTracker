@@ -161,7 +161,7 @@ def record_rate_limit_event(identifier: str, action: str) -> None:
 def check_login_rate_limit(email: str, client_ip: str) -> tuple[bool, str | None]:
     norm_email = (email or "").strip().lower()
     if client_ip and is_rate_limited(
-        f"ip:{client_ip}", "login_fail", LOGIN_RATE_LIMIT_MAX_FAILURES * 2, LOGIN_RATE_LIMIT_WINDOW_MINUTES
+        f"ip:{client_ip}", "login_fail", LOGIN_RATE_LIMIT_MAX_FAILURES * 10, LOGIN_RATE_LIMIT_WINDOW_MINUTES
     ):
         return False, f"Too many failed login attempts from your IP. Try again in {LOGIN_RATE_LIMIT_WINDOW_MINUTES} minutes."
     if norm_email and is_rate_limited(
@@ -568,8 +568,8 @@ def register_user(
     if len(full_name) < 2:
         return False, "Please enter your full name (at least 2 characters)."
 
-    if not re.match(r"^[a-z0-9._%+-]+@gmail\.com$", email):
-        return False, "Please enter a valid Gmail address ending with @gmail.com."
+    if not re.match(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$", email):
+        return False, "Please enter a valid work or personal email address."
 
     if len(password or "") < 8 or (password or "").lower() in FORBIDDEN_WEAK_PASSWORDS:
         return False, "Password must be at least 8 characters long and not a common weak password."

@@ -18,22 +18,37 @@ def _require_user_scope(user_email: str | None, is_admin: bool) -> str | None:
     return clean_email
 
 
-def find_duplicate_batch_by_hash(file_hash: str, cur=None) -> dict | None:
-    """Check if an identical file (by SHA-256) was already uploaded to prevent double-counting."""
+def find_duplicate_batch_by_hash(file_hash: str, user_email: str = None, cur=None) -> dict | None:
+    """Check if an identical file (by SHA-256) was already uploaded by this user to prevent double-counting
+    without leaking or blocking other users' uploads.
+    """
     if not file_hash:
         return None
+    norm_user = (user_email or "").strip().lower() or None
 
     def _query(cursor):
-        cursor.execute(
-            """
-            SELECT batch_id, filename, upload_timestamp, ingested_by_user, detected_category
-            FROM upload_batches
-            WHERE file_hash_sha256 = %s
-            ORDER BY batch_id DESC
-            LIMIT 1;
-            """,
-            (file_hash,),
-        )
+        if norm_user:
+            cursor.execute(
+                """
+                SELECT batch_id, filename, upload_timestamp, ingested_by_user, detected_category
+                FROM upload_batches
+                WHERE file_hash_sha256 = %s AND LOWER(ingested_by_user) = %s
+                ORDER BY batch_id DESC
+                LIMIT 1;
+                """,
+                (file_hash, norm_user),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT batch_id, filename, upload_timestamp, ingested_by_user, detected_category
+                FROM upload_batches
+                WHERE file_hash_sha256 = %s
+                ORDER BY batch_id DESC
+                LIMIT 1;
+                """,
+                (file_hash,),
+            )
         row = cursor.fetchone()
         if not row:
             return None
@@ -672,6 +687,10 @@ def update_emission_factor(factor_id: int, new_factor: float, changed_by: str, r
                 row[4],
             )
             new_fac_float = float(new_factor)
+            if new_fac_float == 0.0 and old_factor > 0.0 and activity_type != "bike":
+                raise ValueError(
+                    f"Cannot set non-zero emission factor '{activity_type}' to 0.0 (enter a positive value)."
+                )
 
             cur.execute(
                 "UPDATE emission_factors SET co2e_factor = %s WHERE factor_id = %s;",

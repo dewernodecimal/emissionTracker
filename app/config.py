@@ -89,11 +89,12 @@ MAX_UNCOMPRESSED_ZIP_BYTES = MAX_UNCOMPRESSED_ZIP_MB * 1024 * 1024
 MAX_ZIP_COMPRESSION_RATIO = float(os.getenv("MAX_ZIP_COMPRESSION_RATIO", "100.0"))
 MAX_ZIP_ENTRIES = int(os.getenv("MAX_ZIP_ENTRIES", "2000"))
 
-# Rate limit thresholds
+# Rate limit thresholds & reverse-proxy trust
 LOGIN_RATE_LIMIT_MAX_FAILURES = int(os.getenv("LOGIN_RATE_LIMIT_MAX_FAILURES", "5"))
 LOGIN_RATE_LIMIT_WINDOW_MINUTES = int(os.getenv("LOGIN_RATE_LIMIT_WINDOW_MINUTES", "15"))
 SIGNUP_RATE_LIMIT_MAX_ATTEMPTS = int(os.getenv("SIGNUP_RATE_LIMIT_MAX_ATTEMPTS", "5"))
 SIGNUP_RATE_LIMIT_WINDOW_MINUTES = int(os.getenv("SIGNUP_RATE_LIMIT_WINDOW_MINUTES", "60"))
+TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def validate_startup_config(active_db_url: str | None = None) -> None:

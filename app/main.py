@@ -472,12 +472,12 @@ def show_auth_page():
 
             with login_tab:
                 with st.form("login_form"):
-                    email = st.text_input("Work Email *", placeholder="john.smith@gmail.com")
+                    email = st.text_input("Work Email *", placeholder="john.smith@company.com")
                     password = st.text_input("Password *", type="password", placeholder="Enter your password")
                     submitted = st.form_submit_button("Login", use_container_width=True, type="primary")
                     if submitted:
-                        if not email.strip().lower().endswith("@gmail.com"):
-                            st.error("Please enter a valid @gmail.com address.")
+                        if not re.match(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$", email.strip().lower()):
+                            st.error("Please enter a valid email address.")
                         else:
                             try:
                                 auth_resp = api_login(email, password)
@@ -496,7 +496,7 @@ def show_auth_page():
                         first_name = st.text_input("First Name *", placeholder="John")
                     with c_n2:
                         last_name = st.text_input("Last Name *", placeholder="Smith")
-                    email = st.text_input("Work Email *", placeholder="john.smith@gmail.com")
+                    email = st.text_input("Work Email *", placeholder="john.smith@company.com")
                     c_pw1, c_pw2 = st.columns(2)
                     with c_pw1:
                         password = st.text_input("Password *", type="password", placeholder="Min. 8 characters")
@@ -1688,8 +1688,10 @@ try:
                     c_f1, c_f2 = st.columns([2, 1])
                     with c_f1:
                         selected_label = st.selectbox("Select Factor", list(factor_options.keys()))
+                        selected_fid = factor_options[selected_label]
+                        selected_cur_val = float(df_fac.loc[df_fac["factor_id"] == selected_fid, "co2e_factor"].iloc[0])
                     with c_f2:
-                        new_val = st.number_input("New CO₂e Factor (kg/unit)", min_value=0.0, format="%.6f")
+                        new_val = st.number_input("New CO₂e Factor (kg/unit)", min_value=0.0, value=selected_cur_val, format="%.6f")
                     reason = st.text_input("Reason for Change", placeholder="e.g. Updated to EPA 2025 Hub revision")
                     if st.form_submit_button("Update Factor", type="primary"):
                         try:

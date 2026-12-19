@@ -141,4 +141,5 @@ def edit_emission_factor(
             details=str(err),
             status="FAILED",
         )
-        raise HTTPException(status_code=404, detail=str(err))
+        code = 404 if "not found" in str(err).lower() else 400
+        raise HTTPException(status_code=code, detail=str(err))

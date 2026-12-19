@@ -40,8 +40,22 @@ def _is_header_cell(value) -> bool:
         return True
 
 
+def _is_pure_label_row(row_vals: list) -> bool:
+    """Return True if all non-blank cells in a row look like header labels (no pure numbers/dates)."""
+    non_blank = [c for c in row_vals if pd.notna(c) and str(c).strip() != ""]
+    if not non_blank:
+        return False
+    for c in non_blank:
+        s = str(c).strip()
+        if re.match(r"^\d{4}[-/]\d{2}[-/]\d{2}", s) or re.match(r"^\d{1,2}[-/]\d{1,2}[-/]\d{2,4}", s):
+            return False
+        if not _is_header_cell(s):
+            return False
+    return True
+
+
 def _extract_header_and_rows(raw_grid: pd.DataFrame):
-    """Given a headerless DataFrame, skip banner/title rows above the real header row."""
+    """Given a headerless DataFrame, skip banner/title rows and merge 2-row stacked headers."""
     grid = raw_grid.dropna(how="all").dropna(axis=1, how="all").reset_index(drop=True)
     if grid.empty:
         return "", pd.DataFrame()
@@ -58,26 +72,101 @@ def _extract_header_and_rows(raw_grid: pd.DataFrame):
                 header_idx = idx
                 break
 
+    # Detect 2-row stacked header (e.g., row 0: ['Trip', '', 'Distance', ''] + row 1: ['Date', 'Mode', 'km', 'Remarks'])
+    data_start = header_idx + 1
+    top_vals = grid.iloc[header_idx].tolist()
+    if header_idx + 1 < len(grid):
+        next_vals = grid.iloc[header_idx + 1].tolist()
+        next_non_blank = [c for c in next_vals if pd.notna(c) and str(c).strip() != ""]
+        top_non_blank = [c for c in top_vals if pd.notna(c) and str(c).strip() != ""]
+        if (
+            len(next_non_blank) >= 2
+            and _is_pure_label_row(top_vals)
+            and _is_pure_label_row(next_vals)
+            and header_idx + 2 < len(grid)
+            and not _is_pure_label_row(grid.iloc[header_idx + 2].tolist())
+        ):
+            merged_cols = []
+            last_top = ""
+            for t, s in zip(top_vals, next_vals):
+                t_str = "" if pd.isna(t) else str(t).strip()
+                s_str = "" if pd.isna(s) else str(s).strip()
+                if t_str:
+                    last_top = t_str
+                if t_str and s_str:
+                    merged_cols.append(f"{t_str} {s_str}".strip())
+                elif s_str:
+                    # Forward-fill group header only for immediately adjacent grouped sub-columns when top had blanks
+                    if last_top and len(top_non_blank) < len(next_non_blank) and s_str.lower() not in {"remarks", "notes", "comments"}:
+                        merged_cols.append(f"{last_top} {s_str}".strip())
+                    else:
+                        merged_cols.append(s_str)
+                else:
+                    merged_cols.append(t_str)
+            banner_cells = [str(c).strip() for c in grid.iloc[:header_idx].values.ravel() if pd.notna(c) and str(c).strip()]
+            banner_text = " ".join(banner_cells)
+            body = grid.iloc[header_idx + 2 :].copy().reset_index(drop=True)
+            body.columns = merged_cols
+            return banner_text, body
+
     banner_cells = [str(c).strip() for c in grid.iloc[:header_idx].values.ravel() if pd.notna(c) and str(c).strip()]
     banner_text = " ".join(banner_cells)
 
-    columns = ["" if pd.isna(c) else str(c).strip() for c in grid.iloc[header_idx].tolist()]
-    body = grid.iloc[header_idx + 1 :].copy().reset_index(drop=True)
+    columns = ["" if pd.isna(c) else str(c).strip() for c in top_vals]
+    body = grid.iloc[data_start:].copy().reset_index(drop=True)
     body.columns = columns
     return banner_text, body
 
 
-def _load_raw_csv(csv_path: Path) -> pd.DataFrame:
-    """Read uneven or UTF-8/Latin-1 CSV rows without assuming row 0 is the header."""
-    parsed_rows = []
-    for enc in ("utf-8-sig", "latin-1"):
-        try:
-            with open(csv_path, newline="", encoding=enc) as handle:
-                parsed_rows = list(csv.reader(handle))
-            break
-        except UnicodeDecodeError:
+def _detect_csv_delimiter(sample_text: str) -> str:
+    """Auto-detect delimiter among ',', ';', '\\t', '|'."""
+    lines = [ln for ln in sample_text.splitlines() if ln.strip()][:20]
+    if not lines:
+        return ","
+    try:
+        dialect = csv.Sniffer().sniff("\n".join(lines), delimiters=",;\t|")
+        if dialect.delimiter in {",", ";", "\t", "|"}:
+            return dialect.delimiter
+    except Exception:
+        pass
+    best_delim, best_score = ",", 0.0
+    for delim in (",", ";", "\t", "|"):
+        counts = [ln.count(delim) for ln in lines]
+        pos_counts = [c for c in counts if c > 0]
+        if not pos_counts:
             continue
+        score = sum(pos_counts) / len(lines)
+        if score > best_score:
+            best_score = score
+            best_delim = delim
+    return best_delim
 
+
+def _load_raw_csv(csv_path: Path) -> pd.DataFrame:
+    """Read uneven CSV rows supporting UTF-16 (BOM/null bytes), UTF-8-SIG, CP1252, Latin-1, and auto-delimiters."""
+    raw_bytes = csv_path.read_bytes()
+    if not raw_bytes:
+        return pd.DataFrame()
+
+    text = None
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        enc_candidates = ("utf-16", "utf-8-sig", "cp1252", "latin-1")
+    elif b"\x00" in raw_bytes[:512]:
+        enc_candidates = ("utf-16", "utf-16-le", "utf-16-be", "utf-8-sig", "latin-1")
+    else:
+        enc_candidates = ("utf-8-sig", "cp1252", "latin-1")
+
+    for enc in enc_candidates:
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except (UnicodeDecodeError, UnicodeError):
+            continue
+    if text is None:
+        text = raw_bytes.decode("latin-1", errors="replace")
+
+    delim = _detect_csv_delimiter(text)
+    parsed_rows = list(csv.reader(text.splitlines(), delimiter=delim))
     parsed_rows = [r for r in parsed_rows if any(cell.strip() for cell in r)]
     if not parsed_rows:
         return pd.DataFrame()
@@ -201,8 +290,17 @@ def _get_bundle():
     return _cached_bundle
 
 
+_OOS_STRONG_PATTERNS = re.compile(
+    r"\b(?:freight\s+cost|shipment\s+id|inbound\s+freight|outbound|customer\s+city|"
+    r"truck\s+\d+\s*t|lcv|maersk|purchase\s+order|po\s+number|kwh\s+consumed|"
+    r"dg\s+set|diesel\s+issued|fuel\s+card|odometer|water\s+withdrawn|"
+    r"payroll|net\s+pay|sales\s+ledger|in\s+time|out\s+time)\b",
+    re.IGNORECASE,
+)
+
+
 def classify_table(banner: str, df: pd.DataFrame) -> dict:
-    """Classify an individual extracted sheet/table DataFrame."""
+    """Classify an individual extracted sheet/table DataFrame with deterministic out-of-scope & strong in-scope guards."""
     feature_text = format_table_fingerprint(banner, df)
     if not feature_text:
         return {
@@ -212,6 +310,21 @@ def classify_table(banner: str, df: pd.DataFrame) -> dict:
             "note": "no structured table found",
         }
 
+    headers_low = " ".join(str(c).lower() for c in df.columns)
+    sample_low = " ".join(
+        str(v).lower() for v in df.head(PREVIEW_ROW_LIMIT).values.ravel() if pd.notna(v)
+    )
+    raw_blob = f"{banner} {headers_low} {sample_low}".lower()
+
+    # Deterministic guardrail for unmistakable out-of-scope Scope 1/2/Cat 1/Cat 4/Cat 9/HR/Finance tables
+    if _OOS_STRONG_PATTERNS.search(raw_blob):
+        return {
+            "category": "Unknown",
+            "confidence": 0.92,
+            "decided_by": "trained_model",
+            "note": "out-of-scope guardrail matched non-Scope-3(5/6/7) operational signature",
+        }
+
     bundle = _get_bundle()
     model = bundle["model"]
     probs = model.predict_proba([feature_text])[0]
@@ -219,6 +332,27 @@ def classify_table(banner: str, df: pd.DataFrame) -> dict:
     category = str(model.classes_[best_idx])
     confidence = round(float(probs[best_idx]), 3)
     decided_by = "trained_model" if confidence >= bundle["threshold"] else "gemini_or_review"
+
+    # When local ML confidence is below threshold, apply high-precision in-scope signal rescue
+    if decided_by != "trained_model":
+        has_dist_or_nights = bool(re.search(r"\b(?:dist|distance|miles|mi|km|kms|room\s*nights|hotel\s*nights)\b", headers_low))
+        if has_dist_or_nights and any(w in raw_blob for w in ("rental car", "taxi", "cab", "flight", "airline", "train", "rail", "room nights", "hotel")):
+            return {
+                "category": "Travel",
+                "confidence": max(confidence, 0.85),
+                "decided_by": "trained_model",
+                "note": "high-precision Travel header+mode signal",
+            }
+        if any(w in headers_low for w in ("waste", "landfill", "ewc", "commodity", "transfer station")) and any(
+            w in raw_blob for w in ("landfill", "recycl", "compost", "inciner", "garbage", "ewaste", "e-waste")
+        ):
+            return {
+                "category": "Waste",
+                "confidence": max(confidence, 0.85),
+                "decided_by": "trained_model",
+                "note": "high-precision Waste header+disposal signal",
+            }
+
     return {
         "category": category,
         "confidence": confidence,

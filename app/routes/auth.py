@@ -1,7 +1,7 @@
 from typing import Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
-from app.config import APP_ENV, JWT_EXPIRE_MINUTES, SMTP_HOST
+from app.config import APP_ENV, JWT_EXPIRE_MINUTES, SMTP_HOST, TRUST_PROXY_HEADERS
 from app.routes.deps import bearer_scheme, get_current_user
 from app.schemas import (
     LoginRequest,
@@ -33,9 +33,10 @@ router = APIRouter(prefix="/auth", tags=["1. Authentication"])
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    if TRUST_PROXY_HEADERS:
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
     return request.client.host if request.client else "local"
 
 

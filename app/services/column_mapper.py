@@ -35,10 +35,13 @@ FIELD_ALIASES = {
         "mode", "mode of travel", "mode of journey", "mode used", "travel mode",
         "transport mode", "conveyance mode", "conveyance", "main way of getting to work",
         "how do you get to office on most days", "mode of travel to office",
-        "vehicle type", "vehicle", "vehicle category", "car category", "commute mode",
-        "transit choice", "seat type", "route name", "route", "shuttle no",
+        "what is your primary mode of commuting",
+        "vehicle type", "vehicle", "vehicle category", "vehicle make", "car category",
+        "commute mode", "commute method", "expense type", "trip type",
+        "transit choice", "seat type", "route name", "shuttle no",
         "waste type", "type of garbage", "garbage type", "waste stream", "waste fraction",
-        "material stream", "debris type", "description of scrap", "product category",
+        "material", "material stream", "commodity", "debris type", "description of scrap",
+        "description of waste", "asset type", "load type", "product category",
         "stream type", "activity type", "activity details", "entry type", "category",
         "airline", "airline code", "carrier", "carrier cd", "flight no", "flight number",
         "outbound flight", "train name", "train no", "train number",
@@ -47,11 +50,12 @@ FIELD_ALIASES = {
     ],
     "subtype_or_disposal": [
         "disposal", "disposal method", "disposal route", "mode of disposal", "current fate",
+        "fate", "sent to", "treatment", "treatment route", "service type",
         "dumping processing yard", "dump site c d plant", "processing yard", "treatment method",
-        "disposed at", "channelised to", "aggregator", "party",
+        "disposed at", "dropoff site", "channelised to", "aggregator", "party",
         "own vehicle fuel", "vehicle fuel", "fuel type", "fuel",
         "is your vehicle petrol diesel cng or electric",
-        "cabin class", "booking class", "cabin cd", "class",
+        "cabin class", "booking class", "cabin cd", "class of service", "class",
     ],
     "hotel_nights": [
         "hotel nights", "no of nights", "room nights", "nights stayed", "nights",
@@ -62,24 +66,29 @@ FIELD_ALIASES = {
         "how many days did you come to office last week", "working days", "office days",
     ],
     "activity_value": [
-        "distance", "distance km", "distance kms", "distance miles", "distance mi",
+        "km", "kms", "distance", "distance km", "distance kms", "distance miles", "distance mi",
+        "dist mi", "dist km", "route km", "business miles", "segment miles",
         "actual kms", "actual km", "planned kms", "planned km", "total kms", "total run km",
         "approx kms", "kms claimed", "stage km", "gcd km", "route length km",
-        "home to work distance km", "roughly how many km is your home from office",
+        "home to work distance km", "home distance km",
+        "roughly how many km is your home from office",
         "zone distance slab", "haul km", "passenger km", "passenger miles", "mileage", "miles",
-        "one way km", "one way kms", "avg one way km", "one way miles",
+        "miles flown", "one way km", "one way kms", "avg one way km", "one way miles",
         "approx km one way", "home to campus km", "round trip km", "round trip miles",
-        "commute distance", "qty", "quantity", "quantity kg", "qty sold kgs",
-        "total quantity mt", "tonnage mt", "est tonnes", "garbage lifted tons",
-        "wet input kg", "sample wt kg", "total kg", "amount", "weight", "weight kg",
-        "approx wt kg", "mass kg", "net weight", "net wt kg", "waste weight", "tonnes", "kgs",
+        "daily round trip miles", "commute distance", "qty", "quantity", "quantity kg",
+        "qty sold kgs", "quantity tonnes", "total quantity mt", "tonnage", "tonnage mt",
+        "est tonnes", "garbage lifted tons", "wet input kg", "sample wt kg", "total kg",
+        "kg collected", "weight", "weight kg", "weight lbs", "weight tonnes", "weight t",
+        "wt in tons", "gross wt", "approx wt kg", "mass kg", "net weight", "net wt kg",
+        "waste weight", "load weight", "tonnes", "tons", "kgs",
     ],
     "unit": [
         "unit", "units", "uom", "unit of measure", "measurement unit",
     ],
     "date_occurred": [
         "date", "travel date", "booking date", "trip date", "collection day",
-        "pickup date", "activity date", "transaction date", "posting date",
+        "pickup date", "activity date", "transaction date", "posting date", "service date",
+        "report date", "departure date", "recycling date", "check in", "check out",
         "journey dt", "journey on", "doj", "dep dt", "log date", "date of sale",
         "garage out date", "visit date", "month", "period",
     ],
@@ -91,32 +100,42 @@ FIELD_ALIASES = {
     "employee_or_entity": [
         "emp id", "employee id", "emp code", "traveller emp code", "employee number",
         "emp no", "employee", "employee name", "staff", "pax name", "guest", "driver",
-        "passenger", "passenger name", "attendee", "staff code", "badge no", "emp dept",
+        "passenger name", "attendee", "staff code", "badge no", "emp dept",
         "vendor", "collected by", "hauler", "supplier", "transporter", "contractor",
     ],
 }
 
 NON_ACTIVITY_NUMERIC = {
+    "amount", "amount inr", "total amount", "approved amount", "invoice amount",
     "cost", "cost inr", "fare", "fare inr", "fare paid", "basic fare", "total fare",
     "ticket fare", "tickets cost", "stay cost", "tkt amt", "price", "price usd",
+    "price gbp", "unit price", "total", "total cost", "total cost usd", "freight cost",
+    "total charges", "charge", "claim value", "rate mile",
     "per diem", "per diem inr", "rate", "rate per kg", "ticket cost", "reimbursement",
     "claim amt", "transaction amount", "amount paid", "bill amount", "sale value",
     "landfill tipping fee", "monthly deduction", "toll parking", "k3", "yq",
     "no of bags", "bags", "no of units", "number of units", "total units",
-    "truck loads", "trips made", "passengers boarded", "opening km", "closing km",
+    "passengers", "riders", "trips", "truck loads", "trips made", "passengers boarded",
+    "opening km", "closing km", "odometer", "kwh consumed", "litres", "net pay",
     "machine hours", "garden trimmings kg", "compost output kg",
     "residence pincode", "pincode", "zip", "emp code", "employee id",
     "employee number", "emp no", "wfh days", "remote days wk", "sl", "sl no", "seg id",
 }
 
+_NON_ACTIVITY_PATTERN = re.compile(
+    r"\b(?:amount|price|cost|fare|charge|charges|inr|usd|gbp|eur|rupees|pay|salary|"
+    r"deduction|tipping\s+fee|reimbursement|claim\s+amt|claim\s+value|passengers|riders)\b",
+    re.IGNORECASE,
+)
+
 
 def _norm_header(col: str) -> str:
-    text = re.sub(r"[_\-/().,:;]+", " ", str(col).lower())
+    text = re.sub(r"[_\-/()\[\].,:;]+", " ", str(col).lower())
     return re.sub(r"\s+", " ", text).strip()
 
 
 def extract_unit_hint_from_header(col_name: str) -> str:
-    """Detect unit embedded inside a header like 'Distance (km)', 'Approx Wt (Kg)', or 'Apr-26 (kg)'."""
+    """Detect unit embedded inside a header like 'Distance (km)', 'Weight (T)', 'Mass [kg]', or 'Waste (Ltrs)'."""
     if not col_name:
         return ""
     norm = _norm_header(col_name)
@@ -143,7 +162,7 @@ def extract_unit_hint_from_header(col_name: str) -> str:
         return "short tons"
     if "long ton" in norm or "imperial ton" in norm or "uk ton" in norm:
         return "long tons"
-    if tokens & {"ton", "tons", "tonne", "tonnes", "mt"} or "metric ton" in norm:
+    if tokens & {"ton", "tons", "tonne", "tonnes", "mt", "t", "tn"} or "metric ton" in norm:
         return "tonnes"
     if tokens & {"quintal", "quintals", "qtl"}:
         return "quintals"
@@ -151,6 +170,10 @@ def extract_unit_hint_from_header(col_name: str) -> str:
         return "lbs"
     if tokens & {"oz", "ounce", "ounces"}:
         return "oz"
+    if tokens & {"m3", "cbm"} or "cubic meter" in norm or "cubic metre" in norm:
+        return "m3"
+    if tokens & {"litre", "litres", "liter", "liters", "ltr", "ltrs"}:
+        return "litres"
     if tokens & {"night", "nights"} or "room night" in norm:
         return "room-night"
     if tokens & {"hour", "hours", "hr", "hrs"}:
@@ -213,8 +236,8 @@ def _fuzzy_map_columns(columns: list[str]) -> tuple[dict, dict]:
         "unit",
         "hotel_nights",
         "days_per_week",
-        "subtype_or_disposal",
         "activity_value",
+        "subtype_or_disposal",
         "activity_type",
         "date_occurred",
         "employee_or_entity",
@@ -229,7 +252,14 @@ def _fuzzy_map_columns(columns: list[str]) -> tuple[dict, dict]:
             norm_col = _norm_header(col)
             if not norm_col:
                 continue
-            if field in {"activity_value", "unit", "activity_type"} and norm_col in NON_ACTIVITY_NUMERIC:
+            if field in {"activity_value", "unit", "activity_type"} and (
+                norm_col in NON_ACTIVITY_NUMERIC or _NON_ACTIVITY_PATTERN.search(norm_col)
+            ):
+                continue
+            col_tokens = set(norm_col.split())
+            if field == "subtype_or_disposal" and (col_tokens & {"date", "dt"}):
+                continue
+            if field == "date_occurred" and "type" in col_tokens:
                 continue
             score = _best_fuzzy_score(norm_col, FIELD_ALIASES[field])
             if field == "activity_value" and score >= FUZZY_THRESHOLD:

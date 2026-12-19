@@ -512,7 +512,9 @@ class TestSecurityDataCorrectnessAndOpsAudit(unittest.TestCase):
         self.assertEqual(r_health.json()["status"], "healthy")
         self.assertGreaterEqual(r_health.json()["migrations_applied"], 3)
 
-        r_metrics = self.client.get("/metrics")
+        r_metrics_unauth = self.client.get("/metrics")
+        self.assertEqual(r_metrics_unauth.status_code, 401)
+        r_metrics = self.client.get("/metrics", headers=self.admin_headers)
         self.assertEqual(r_metrics.status_code, 200)
         self.assertIn("carbon_tracker_http_requests_total", r_metrics.text)
 

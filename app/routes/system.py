@@ -1,9 +1,10 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from fastapi.responses import PlainTextResponse
 from app.config import GEMINI_API_KEY, GEMINI_DATA_SHARING_ENABLED
 from app.database import get_connection, get_pool_status
 from app.logger import get_logger, get_metrics_snapshot
 from app.ml.scope3_classifier import MODEL_BUNDLE_PATH
+from app.routes.deps import require_admin
 
 router = APIRouter(tags=["8. System & Health"])
 _log = get_logger("system")
@@ -64,8 +65,8 @@ def health_check():
     }
 
 
-@router.get("/metrics", response_class=PlainTextResponse, summary="Prometheus Observability Metrics")
-def prometheus_metrics():
+@router.get("/metrics", response_class=PlainTextResponse, summary="Prometheus Observability Metrics (Admin Only)")
+def prometheus_metrics(admin_user: dict = Depends(require_admin)):
     """Expose Prometheus-formatted operational counters & connection pool gauges for monitoring."""
     snap = get_metrics_snapshot()
     pool_info = get_pool_status()
